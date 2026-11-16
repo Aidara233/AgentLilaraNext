@@ -1,0 +1,14 @@
+<Project>
+  <!--
+    NU1900 is "the package vulnerability feed could not be read", and it is a fact about the network rather than about
+    this repository. Two projects here turn warnings into errors (ALN.Api, ALN.Adapter.Qq, ALN.WebUi), which made an
+    offline build fail with `error NU1900` — measured while publishing: the publish died at restore and left a stale
+    directory behind, which then could not start. A build must not depend on reaching nuget.org, so the warning stays a
+    warning everywhere.
+  -->
+  <PropertyGroup>
+    <!-- WarningsNotAsErrors is what a *compiler* warning asks for; NU1900 arrives from restore, which decides for itself.
+         NoWarn is the spelling that reaches it, and it keeps the line out of the build log instead of failing it. -->
+    <NoWarn>$(NoWarn);NU1900</NoWarn>
+  </PropertyGroup>
+</Project>

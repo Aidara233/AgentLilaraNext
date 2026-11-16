@@ -26,31 +26,71 @@
   <ItemGroup>
     <Content Include="resources/**/*" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+  <!--
+    The module packages the host loads from beside its own binary: <base>/modules/<id>/{plugin.json, <id>.dll, <id>.deps.json}
+    (Program.cs, "Path.Combine(AppContext.BaseDirectory, "modules", ...)"). They are separate projects with
+    ReferenceOutputAssembly=false — the host compiles against Contracts and each package is loaded at run time — which is
+    exactly why nothing copies them on its own: a ProjectReference with no output reference contributes nothing to the
+    publish file set, and a target that only wrote into $(OutDir) produced a published build that could not start
+    ("Could not read plugin.json.", and nothing else, because the first package was missing). So the list is data here,
+    and the target below copies it to both outputs.
+  -->
+  <ItemGroup>
+    <ModulePackage Include="adapter.file" Project="..\ALN.Adapter.File\ALN.Adapter.File.csproj"
+                   PluginJson="..\ALN.Adapter.File\plugin.json" />
+    <ModulePackage Include="adapter.qq" Project="..\ALN.Adapter.Qq\ALN.Adapter.Qq.csproj"
+                   PluginJson="..\ALN.Adapter.Qq\plugin.json" />
+    <ModulePackage Include="model.openai-chat" Project="..\ALN.Model.OpenAIChat\ALN.Model.OpenAIChat.csproj"
+                   PluginJson="..\ALN.Model.OpenAIChat\plugin.json" />
+    <ModulePackage Include="archive" Project="..\ALN.Archive\ALN.Archive.csproj"
+                   PluginJson="..\ALN.Archive\plugin.json" />
+    <!-- One package made of several assemblies: the built-in managers behind a single plugin.json. -->
+    <ModulePackage Include="bundled.runtime" Project="..\ALN.BundledModules\ALN.BundledModules.csproj"
+                   PluginJson="..\ALN.BundledModules\plugin.json" />
+  </ItemGroup>
+  <!-- Archive is loaded as a package and was previously copied out of whatever happened to be in its bin/ already, which
+       made a clean clone publish nothing (or, worse, an old build). Building it here is what keeps that honest. -->
+  <ItemGroup>
+    <ProjectReference Include="..\ALN.Archive\ALN.Archive.csproj" ReferenceOutputAssembly="false" />
+  </ItemGroup>
   <!-- Content copying never deletes anything: a renamed or removed prompt fragment would sit in the output forever
        and keep appearing in prompts.list as a group somebody can select. The shipped prompts are a whole tree, so
        they are mirrored rather than merged. -->
   <Target Name="MirrorPromptResources" BeforeTargets="PrepareForBuild">
     <RemoveDir Directories="$(OutDir)resources/prompts" />
   </Target>
-  <Target Name="CopyModulePackages" AfterTargets="Build">
-    <MakeDir Directories="$(OutDir)modules/adapter.file" />
-    <Copy SourceFiles="$(MSBuildProjectDirectory)/../ALN.Adapter.File/bin/$(Configuration)/net10.0/ALN.Adapter.File.dll;$(MSBuildProjectDirectory)/../ALN.Adapter.File/bin/$(Configuration)/net10.0/ALN.Adapter.File.deps.json;$(MSBuildProjectDirectory)/../ALN.Adapter.File/plugin.json"
-          DestinationFolder="$(OutDir)modules/adapter.file" />
-    <MakeDir Directories="$(OutDir)modules/adapter.qq" />
-    <Copy SourceFiles="$(MSBuildProjectDirectory)/../ALN.Adapter.Qq/bin/$(Configuration)/net10.0/ALN.Adapter.Qq.dll;$(MSBuildProjectDirectory)/../ALN.Adapter.Qq/bin/$(Configuration)/net10.0/ALN.Adapter.Qq.deps.json;$(MSBuildProjectDirectory)/../ALN.Adapter.Qq/plugin.json"
-          DestinationFolder="$(OutDir)modules/adapter.qq" />
-    <MakeDir Directories="$(OutDir)modules/bundled.runtime" />
+  <!--
+    Runs after Build (so bin/ works) and after Publish (so a published single-file build works). The assembly path comes
+    from the package project's own GetTargetPath rather than from a hand-written "bin/$(Configuration)/net10.0" — the
+    hand-written one silently pointed at a non-RID folder while `-r win-x64` built a RID-specific one, which is the kind
+    of drift that behaves differently on the machine that wrote it.
+  -->
+  <Target Name="CopyModulePackages" AfterTargets="Build;Publish" Outputs="%(ModulePackage.Identity)">
+    <MSBuild Projects="%(ModulePackage.Project)" Targets="GetTargetPath" BuildInParallel="false"
+             RemoveProperties="RuntimeIdentifier">
+      <Output TaskParameter="TargetOutputs" ItemName="_ModulePackageAssembly" />
+    </MSBuild>
+    <PropertyGroup>
+      <_ModuleAssembly>@(_ModulePackageAssembly)</_ModuleAssembly>
+      <_ModuleFolder>@(_ModulePackageAssembly->'%(RootDir)%(Directory)')</_ModuleFolder>
+      <_ModuleTarget>modules\%(ModulePackage.Identity)</_ModuleTarget>
+      <_ModulePackageId>%(ModulePackage.Identity)</_ModulePackageId>
+    </PropertyGroup>
     <ItemGroup>
-      <BundledModuleFiles Include="$(MSBuildProjectDirectory)/../ALN.BundledModules/bin/$(Configuration)/net10.0/*.dll" />
-      <BundledModuleFiles Include="$(MSBuildProjectDirectory)/../ALN.BundledModules/bin/$(Configuration)/net10.0/ALN.BundledModules.deps.json" />
-      <BundledModuleFiles Include="$(MSBuildProjectDirectory)/../ALN.BundledModules/plugin.json" />
+      <_ModulePayload Include="$(_ModuleAssembly)" />
+      <_ModulePayload Include="%(ModulePackage.PluginJson)" />
+      <_ModulePayload Include="$(_ModuleFolder)*.deps.json" />
     </ItemGroup>
-    <Copy SourceFiles="@(BundledModuleFiles)" DestinationFolder="$(OutDir)modules/bundled.runtime" />
-    <MakeDir Directories="$(OutDir)modules/model.openai-chat" />
-    <Copy SourceFiles="$(MSBuildProjectDirectory)/../ALN.Model.OpenAIChat/bin/$(Configuration)/net10.0/ALN.Model.OpenAIChat.dll;$(MSBuildProjectDirectory)/../ALN.Model.OpenAIChat/bin/$(Configuration)/net10.0/ALN.Model.OpenAIChat.deps.json;$(MSBuildProjectDirectory)/../ALN.Model.OpenAIChat/plugin.json"
-          DestinationFolder="$(OutDir)modules/model.openai-chat" />
-    <MakeDir Directories="$(OutDir)modules/archive" />
-    <Copy SourceFiles="$(MSBuildProjectDirectory)/../ALN.Archive/bin/$(Configuration)/net10.0/ALN.Archive.dll;$(MSBuildProjectDirectory)/../ALN.Archive/bin/$(Configuration)/net10.0/ALN.Archive.deps.json;$(MSBuildProjectDirectory)/../ALN.Archive/plugin.json"
-          DestinationFolder="$(OutDir)modules/archive" />
+    <!-- bundled.runtime is several assemblies behind one plugin.json, so it ships its folder rather than one file. -->
+    <ItemGroup Condition="'$(_ModulePackageId)' == 'bundled.runtime'">
+      <_ModulePayload Include="$(_ModuleFolder)*.dll" Exclude="$(_ModuleAssembly)" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_ModulePayload)" DestinationFolder="$(OutDir)$(_ModuleTarget)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(_ModulePayload)" DestinationFolder="$(PublishDir)$(_ModuleTarget)"
+          Condition="'$(PublishDir)' != ''" SkipUnchangedFiles="true" />
+    <ItemGroup>
+      <_ModulePayload Remove="@(_ModulePayload)" />
+      <_ModulePackageAssembly Remove="@(_ModulePackageAssembly)" />
+    </ItemGroup>
   </Target>
 </Project>
