@@ -20,6 +20,21 @@ public static class CoinActions
     public const string Debit = "coin.debit";
     public const string Control = "coin.control";
 
+    /// <summary>
+    /// The other half of the money: <b>looking is not moving.</b> Reads sit at <see cref="AccessLevel.Agent"/> (the
+    /// capability is in <c>AccessLevels</c>), because "how many coins are there, and where did they go" is a question an
+    /// assistant answers rather than a decision a person makes. Writing stays at <see cref="CoinActions.Control"/>,
+    /// which is deliberately absent from the table and therefore <c>full</c>.
+    /// </summary>
+    public const string Read = "coin.read";
+
+    /// <summary>How many coins there are. The internal interface: scripts and host modules answer "how much is left"
+    /// with it instead of reading the purse document themselves.</summary>
+    public const string Balance = "coin.balance";
+
+    /// <summary>The bill: what moved, why, and what was left after each movement.</summary>
+    public const string Bill = "coin.bill";
+
     private const string ParamsJson = """
         {"type":"object","properties":{
           "amount":{"type":"integer","description":"多少枚，必须大于 0"},
@@ -27,17 +42,96 @@ public static class CoinActions
         },"required":["amount","reason"]}
         """;
 
+    private const string BalanceParamsJson = """
+        {"type":"object","properties":{
+          "includeBag":{"type":"boolean","description":"连背包一起看一眼。可选，默认 false（只要数字）"}
+        },"additionalProperties":false}
+        """;
+
+    private const string BillParamsJson = """
+        {"type":"object","properties":{
+          "limit":{"type":"integer","description":"最多几条，1..200，默认 20"},
+          "since":{"type":"string","description":"只看这个时刻之后的，ISO8601，例如 2026-11-16T00:00:00+08:00。可选"}
+        },"additionalProperties":false}
+        """;
+
     public static Result Register(IControlPlane plane, CoinLedger ledger)
     {
         ArgumentNullException.ThrowIfNull(plane);
         ArgumentNullException.ThrowIfNull(ledger);
+
+        // Reading first, and inside the same table as the rest: a script asking "do I have enough" and a script moving
+        // money are the same conversation, and a read that lived outside the action table would be a second way in.
+        var balance = plane.Register(
+            new ActionDescriptor(Balance,
+                "看钱包里有多少枚硬币（顺手可以带上背包）。只读、免费。脚本与其它模块用它回答\"还剩多少\"，"
+                + "不必自己去读钱包那份文档。", Read, Mutating: false,
+                ParamsJson: BalanceParamsJson),
+            async (arguments, cancellationToken) =>
+            {
+                var read = await ledger.ReadAsync(cancellationToken).ConfigureAwait(false);
+                if (!read.Ok || read.Value is null)
+                    return Result<JsonElement>.Failure(read.Error ?? new(ErrorCode.Unavailable, "读不到钱包。"));
+                var state = read.Value;
+                var bag = arguments.ValueKind == JsonValueKind.Object &&
+                          arguments.TryGetProperty("includeBag", out var flag) && flag.ValueKind == JsonValueKind.True;
+                return Result<JsonElement>.Success(JsonSerializer.SerializeToElement(new
+                {
+                    balance = state.Balance,
+                    revision = state.Revision,
+                    bag = bag
+                        ? state.Bag.Select(stack => new { item = stack.Item, count = stack.Count }).ToArray()
+                        : null,
+                    bagUsed = state.Bag.Sum(stack => stack.Count)
+                }));
+            });
+        if (!balance.Ok) return balance;
+
+        var bill = plane.Register(
+            new ActionDescriptor(Bill,
+                "收支账单：最近进出了多少钱、为什么、之后余额多少（零 delta 的行是结算，比如买入后东西进背包）。"
+                + "只保留最近 200 条，更早的看审计/信号日志。只读、免费。", Read, Mutating: false,
+                ParamsJson: BillParamsJson),
+            async (arguments, cancellationToken) =>
+            {
+                var limit = arguments.ValueKind == JsonValueKind.Object && arguments.TryGetProperty("limit", out var many) &&
+                            many.TryGetInt32(out var parsed)
+                    ? parsed
+                    : 20;
+                DateTimeOffset? since = null;
+                if (arguments.ValueKind == JsonValueKind.Object && arguments.TryGetProperty("since", out var from) &&
+                    from.ValueKind == JsonValueKind.String)
+                {
+                    if (!DateTimeOffset.TryParse(from.GetString(), out var when))
+                        return Result<JsonElement>.Failure(new(ErrorCode.Invalid,
+                            "since 要写成带时区的 ISO8601，例如 2026-11-16T00:00:00+08:00。"));
+                    since = when;
+                }
+
+                var entries = await ledger.BillAsync(limit, since, cancellationToken).ConfigureAwait(false);
+                if (!entries.Ok || entries.Value is null) return Result<JsonElement>.Failure(entries.Error!);
+                return Result<JsonElement>.Success(JsonSerializer.SerializeToElement(new
+                {
+                    count = entries.Value.Count,
+                    entries = entries.Value.Select(entry => new
+                    {
+                        at = entry.At,
+                        delta = entry.Delta,
+                        balance = entry.Balance,
+                        revision = entry.Revision,
+                        reason = entry.Reason,
+                        actor = entry.Actor
+                    })
+                }));
+            });
+        if (!bill.Ok) return bill;
 
         var credit = plane.Register(
             new ActionDescriptor(Credit, "给钱包加钱（脚本的备用资金走这里）", Control, Mutating: true,
                 ParamsJson: ParamsJson, Subject: "amount"),
             async (actor, arguments, cancellationToken) =>
             {
-                var (amount, reason, error) = Read(arguments);
+                var (amount, reason, error) = ReadAmount(arguments);
                 if (error is not null) return Result<JsonElement>.Failure(error);
                 var credited = await ledger.CreditAsync(amount, $"script:{reason}", actor.Id, cancellationToken)
                     .ConfigureAwait(false);
@@ -52,7 +146,7 @@ public static class CoinActions
                 ParamsJson: ParamsJson, Subject: "amount"),
             async (actor, arguments, cancellationToken) =>
             {
-                var (amount, reason, error) = Read(arguments);
+                var (amount, reason, error) = ReadAmount(arguments);
                 if (error is not null) return Result<JsonElement>.Failure(error);
                 var debited = await ledger.DebitAsync(amount, $"script:{reason}", actor.Id, cancellationToken)
                     .ConfigureAwait(false);
@@ -64,7 +158,7 @@ public static class CoinActions
         return Result.Success();
     }
 
-    private static (long Amount, string Reason, Error? Error) Read(JsonElement arguments)
+    private static (long Amount, string Reason, Error? Error) ReadAmount(JsonElement arguments)
     {
         var amount = arguments.TryGetProperty("amount", out var amountJson) ? amountJson.GetInt64() : 0;
         var reason = arguments.TryGetProperty("reason", out var reasonJson) ? reasonJson.GetString() : null;

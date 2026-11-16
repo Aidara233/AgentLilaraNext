@@ -78,6 +78,27 @@ public static class CoinService
                           + string.Join('、', state.Bag.Select(stack => $"{stack.Item}×{stack.Count}")));
                     return Result<string>.Success(bag.ToString());
                 }),
+            new("coin.bill", "收支账单", AccessLevel.Agent, Usage: "//coin bill [条数]",
+                Body: async (context, cancellationToken) =>
+                {
+                    var limit = context.Arguments.Count > 0 && int.TryParse(context.Arguments[0], out var many) ? many : 20;
+                    var entries = await ledger.BillAsync(limit, since: null, cancellationToken).ConfigureAwait(false);
+                    if (!entries.Ok || entries.Value is null)
+                        return Result<string>.Failure(entries.Error ?? new(ErrorCode.Unavailable, "读不到账单。"));
+
+                    var read = await ledger.ReadAsync(cancellationToken).ConfigureAwait(false);
+                    var balance = read.Ok && read.Value is not null ? read.Value.Balance.ToString() : "?";
+                    var lines = new List<string> { $"账单（{entries.Value.Count} 条，余额 {balance} 枚）：" };
+                    if (entries.Value.Count == 0) lines.Add("  最近没有收支。");
+                    foreach (var entry in entries.Value)
+                    {
+                        // The sign is the reading, so it is written even for zero ("±0" would be the same information
+                        // said twice): a settlement line is money that did not move and goods that did.
+                        var delta = entry.Delta > 0 ? $"+{entry.Delta}" : entry.Delta.ToString();
+                        lines.Add($"  {entry.At:MM-dd HH:mm}  {delta,6}  →{entry.Balance,7}  {entry.Reason}  ({entry.Actor})");
+                    }
+                    return Result<string>.Success(string.Join('\n', lines));
+                }),
             new("coin.shop", "货架", AccessLevel.Agent, Body: async (context, cancellationToken) =>
             {
                 var read = await ledger.ReadAsync(cancellationToken).ConfigureAwait(false);

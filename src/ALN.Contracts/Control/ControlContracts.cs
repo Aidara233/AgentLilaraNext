@@ -98,6 +98,10 @@ public static class AccessLevels
         // Keeping the cards up to date is the model's own bookkeeping, deliberately at the same depth as reading them:
         // what it may not touch is the level, and that lives behind IdentityControl below (docs/31 §7.1).
         [Capabilities.IdentityWrite] = AccessLevel.Agent,
+        // 硬币：读与写故意不在同一层。看"还有多少枚、都花在哪了"是助手该答的问题；动钱是硬币模块自己的
+        // `coin.control`——它**没有**登记在这张表里，因此是 full，也就是"只有 full 的脚本或人手写的卡能动钱"。
+        // 一个能力族两头不一样深，在这里不是例外而是常态：读的是账，写的是钱（docs/33 §3、§9）。
+        ["coin.read"] = AccessLevel.Agent,
         // 唯一没有跟着降的一格，也是唯一一格"不是改进程、而是决定以后谁的话算数"的：给人定级。
         // 升一个陌生人的等级，等于把指令系统交给他；而这件事没有"问自己人"的机制可以兜底——会话可以提别人，
         // 那就等于一条群消息能把一个人提拔成 operator。所以它留在人这边。

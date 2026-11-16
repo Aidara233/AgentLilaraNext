@@ -14,10 +14,18 @@ namespace ALN.Coin;
 /// Every write is one <see cref="IAtomicWork.AtomicallyAsync"/>: read, decide, write, commit. There is no window in
 /// which the money is gone and the goods are not.
 /// </summary>
-public sealed class CoinLedger(IStateStore store, IAtomicWork atomic, ISignalLog? signals = null, IAuditSink? audit = null)
+public sealed class CoinLedger(IStateStore store, IAtomicWork atomic, ISignalLog? signals = null, IAuditSink? audit = null,
+    TimeProvider? time = null)
 {
     public const string Scope = "coin";
     public const string Key = "state";
+
+    /// <summary>
+    /// How many movements the bill keeps. Two hundred lines is roughly a week of a busy deployment and a few kilobytes
+    /// of JSON, which is the trade the one-document purse asks for: the bill may be short, but it may never be wrong.
+    /// Everything older is still in the audit and the signal log, which keep every write with its revision.
+    /// </summary>
+    public const int BillCapacity = 200;
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private static readonly Address Purse = new("coin", "wallet", "state");
@@ -73,6 +81,46 @@ public sealed class CoinLedger(IStateStore store, IAtomicWork atomic, ISignalLog
         }, cancellationToken);
 
     /// <summary>
+    /// Just the number — the answer to "how many coins are there" for host code that has no use for the rest.
+    ///
+    /// It exists so that asking does not have to mean loading, parsing and understanding a whole purse: the caller that
+    /// wants one number should not have to know what a bag is. Reading is not moving, so nothing here writes.
+    /// </summary>
+    public async ValueTask<Result<long>> BalanceAsync(CancellationToken cancellationToken)
+    {
+        var read = await ReadAsync(cancellationToken).ConfigureAwait(false);
+        return read.Ok && read.Value is not null
+            ? Result<long>.Success(read.Value.Balance)
+            : Result<long>.Failure(read.Error ?? new(ErrorCode.Unavailable, "读不到钱包。"));
+    }
+
+    /// <summary>
+    /// The bill, newest first: what moved, why, and where the balance stood after each movement.
+    ///
+    /// Fails rather than answering empty when the purse could not be read at all, and says out loud when there is no
+    /// history to answer with (a purse written before the bill existed) instead of pretending nothing ever moved.
+    /// </summary>
+    /// <param name="since">Only entries at or after this instant. Null is "as far back as the bill goes".</param>
+    public async ValueTask<Result<IReadOnlyList<CoinEntry>>> BillAsync(int limit, DateTimeOffset? since,
+        CancellationToken cancellationToken)
+    {
+        var read = await ReadAsync(cancellationToken).ConfigureAwait(false);
+        if (!read.Ok || read.Value is null)
+            return Result<IReadOnlyList<CoinEntry>>.Failure(read.Error ?? new(ErrorCode.Unavailable, "读不到钱包。"));
+        if (read.Value.Bill is null)
+            return Result<IReadOnlyList<CoinEntry>>.Failure(new(ErrorCode.Invalid,
+                "这个钱包是在有账单之前写下的，没有历史可查：从下一次收支开始会记账。"));
+
+        var capped = limit <= 0 ? 20 : Math.Min(limit, BillCapacity);
+        var entries = read.Value.Bill
+            .Where(entry => since is null || entry.At >= since)
+            .Reverse()
+            .Take(capped)
+            .ToArray();
+        return Result<IReadOnlyList<CoinEntry>>.Success(entries);
+    }
+
+    /// <summary>
     /// Anything else that changes the purse (goods into the bag, stock down, a purchase recorded). The caller's change
     /// function runs <b>inside</b> the transaction, so it may read the balance it is about to modify.
     /// </summary>
@@ -92,11 +140,22 @@ public sealed class CoinLedger(IStateStore store, IAtomicWork atomic, ISignalLog
             var changed = change(read.Value);
             if (!changed.Ok || changed.Value is null) return Result.Failure(changed.Error!);
 
-            var json = JsonSerializer.Serialize(changed.Value, Json);
+            // The line goes into the same write as the change it describes, so the bill cannot disagree with the number
+            // it explains. Delta is read off the two states rather than asked for: a caller that forgot to mention a
+            // movement would otherwise leave a bill that adds up to the wrong balance.
+            var stamped = changed.Value.Recording(new CoinEntry(
+                (time ?? TimeProvider.System).GetLocalNow(),
+                changed.Value.Balance - read.Value.Balance,
+                changed.Value.Balance,
+                changed.Value.Revision,
+                reason,
+                actor), BillCapacity);
+
+            var json = JsonSerializer.Serialize(stamped, Json);
             var saved = await store.WriteAsync(Scope, Key, json, token).ConfigureAwait(false);
             if (!saved.Ok) return saved;
 
-            written = changed;
+            written = Result<CoinState>.Success(stamped);
             return Result.Success();
         }, cancellationToken).ConfigureAwait(false);
 

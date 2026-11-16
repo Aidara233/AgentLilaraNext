@@ -22,6 +22,7 @@ public sealed class CoinToolSource(CoinLedger ledger, CoinMarket market) : ISess
     public const string Bag = "coin_bag";
     public const string Buy = "coin_buy";
     public const string Use = "coin_use";
+    public const string Ledger = "coin_bill";
 
     public string Id => "coin.tools";
 
@@ -48,6 +49,17 @@ public sealed class CoinToolSource(CoinLedger ledger, CoinMarket market) : ISess
         "使用背包里的一件东西。消耗几件由这件东西自己的脚本决定：可能不消耗，可能消耗一件，也可能全消耗掉。",
         """{"type":"object","properties":{"id":{"type":"string","description":"物品 id，见 coin_bag"},"count":{"type":"integer","description":"用几件，默认 1"}},"required":["id"]}""");
 
+    private static readonly ModelToolDefinition BillDefinition = new(Ledger,
+        "看收支账单：最近进出了多少钱、为什么（买什么、谁投的、脚本为什么加/扣）、每笔之后余额是多少。"
+        + "delta 为 0 的行是结算——钱没动，东西动了（买完进背包、用掉一件）。免费。"
+        + "只保留最近 200 条，更早的只能问人。",
+        """
+        {"type":"object","properties":{
+          "limit":{"type":"integer","description":"最多几条，1..200，默认 20"},
+          "since":{"type":"string","description":"只看这个时刻之后的，带时区的 ISO8601，例如 2026-11-16T00:00:00+08:00。可选"}},
+         "additionalProperties":false}
+        """);
+
     public ValueTask<Result<IReadOnlyList<SessionToolOffer>>> ToolsAsync(RoundContextRequest request,
         CancellationToken cancellationToken)
     {
@@ -65,7 +77,10 @@ public sealed class CoinToolSource(CoinLedger ledger, CoinMarket market) : ISess
             new(new Tool(Bag, (call, ct) => ShowBagAsync(ct)), BagDefinition,
                 ActsExternally: false),
             new(new Tool(Buy, (call, ct) => BuyAsync(call, session, channel, ct)), BuyDefinition),
-            new(new Tool(Use, (call, ct) => UseAsync(call, session, ct)), UseDefinition)
+            new(new Tool(Use, (call, ct) => UseAsync(call, session, ct)), UseDefinition),
+            // Free for the same reason the price is: "how much did I spend on that" is a question the purse exists to
+            // answer, and one that costs a coin to ask is a question the model learns not to ask.
+            new(new Tool(Ledger, (call, ct) => ShowBillAsync(call, ct)), BillDefinition, ActsExternally: false)
         ];
         return ValueTask.FromResult(Result<IReadOnlyList<SessionToolOffer>>.Success(offers));
     }
@@ -114,6 +129,44 @@ public sealed class CoinToolSource(CoinLedger ledger, CoinMarket market) : ISess
                 item = stack.Item,
                 count = stack.Count,
                 name = market.Catalogue.FindItem(stack.Item)?.Name
+            })
+        }, Json));
+    }
+
+    /// <summary>
+    /// The bill, as the model reads it: newest first, money numbers only, with the reason on each line so "why is it
+    /// 70?" is answerable without a second call. A zero delta is kept and named — it is the settlement that put the goods
+    /// in the bag, and a model that never saw those lines would think a purchase had only ever cost money.
+    /// </summary>
+    private async ValueTask<Result<SessionToolResult>> ShowBillAsync(ModelToolCall call, CancellationToken cancellationToken)
+    {
+        var arguments = Parse(call.ArgumentsJson);
+        var limit = arguments is { } given && given.TryGetProperty("limit", out var many) && many.TryGetInt32(out var parsed)
+            ? parsed
+            : 20;
+        DateTimeOffset? since = null;
+        if (arguments is { } withSince && withSince.TryGetProperty("since", out var from) &&
+            from.ValueKind == JsonValueKind.String)
+        {
+            if (!DateTimeOffset.TryParse(from.GetString(), out var when))
+                return Failure(new(ErrorCode.Invalid, "since 要是带时区的 ISO8601，例如 2026-11-16T00:00:00+08:00。"));
+            since = when;
+        }
+
+        var entries = await ledger.BillAsync(limit, since, cancellationToken).ConfigureAwait(false);
+        // "No history" is a refusal here, not an empty list: a purse written before the bill existed cannot answer
+        // "how much did I spend today", and saying so is the only honest answer left.
+        if (!entries.Ok || entries.Value is null) return Failure(entries.Error!);
+        return Answer(JsonSerializer.Serialize(new
+        {
+            count = entries.Value.Count,
+            entries = entries.Value.Select(entry => new
+            {
+                at = entry.At,
+                delta = entry.Delta,
+                balance = entry.Balance,
+                reason = entry.Reason,
+                actor = entry.Actor
             })
         }, Json));
     }

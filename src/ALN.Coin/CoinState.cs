@@ -1,5 +1,22 @@
 namespace ALN.Coin;
 
+/// <summary>
+/// One line of the bill: what moved, why, and what the purse held afterwards.
+///
+/// <b>Why this is in the same document as the balance.</b> A bill kept anywhere else is a bill that can disagree with
+/// the number it is supposed to explain — and the question people actually ask is "why is it 70?", which needs both at
+/// once. One document, one <c>AtomicallyAsync</c>, so there is no moment where the money moved and the line did not.
+///
+/// <b>What it is not:</b> an accounting ledger. Entries are dropped from the front once there are more than
+/// <see cref="CoinLedger.BillCapacity"/>, because a purse nobody can parse is worse than a short bill — the durable
+/// record of every write is the audit and the signal log, which keep every entry and its revision.
+/// </summary>
+/// <param name="Delta">Signed: what this write did to the balance. Zero is legal and means something — a settlement, a
+/// use, a purchase's second half — and reading it as "no line" would hide why the goods changed.</param>
+/// <param name="Balance">The balance <i>after</i> this write, so a reader never has to replay the bill to know where it
+/// stood. <c>Balance - Delta</c> is the balance before it.</param>
+public sealed record CoinEntry(DateTimeOffset At, long Delta, long Balance, long Revision, string Reason, string Actor);
+
 /// <summary>One stack of things in the bag. There is no "stack limit": a thousand of something is one entry.</summary>
 public sealed record CoinStack(string Item, int Count);
 
@@ -30,13 +47,31 @@ public sealed record CoinState(
     IReadOnlyDictionary<string, int> Sold,
     IReadOnlyDictionary<string, IReadOnlyDictionary<string, int>> Purchased,
     IReadOnlyList<string>? Settled = null,
-    IReadOnlyDictionary<string, string>? Gifts = null)
+    IReadOnlyDictionary<string, string>? Gifts = null,
+    /// <summary>
+    /// The last few movements of money, oldest first. Absent on a purse written before the bill existed, which is why it
+    /// is nullable rather than empty: "no history was kept" and "nothing ever moved" are different sentences, and the
+    /// answer to "how much did I spend today" has to be able to say it does not know.
+    /// </summary>
+    IReadOnlyList<CoinEntry>? Bill = null)
 {
     public static CoinState Empty(long balance = 0) => new(
         balance, 0, [],
         new Dictionary<string, int>(StringComparer.Ordinal),
         new Dictionary<string, IReadOnlyDictionary<string, int>>(StringComparer.Ordinal),
         []);
+
+    /// <summary>
+    /// This purse plus one more line, trimmed to <paramref name="capacity"/> from the front. Called inside the write
+    /// that produced the line, so the two cannot be half-done; <see cref="Revision"/> is left to the change that made it.
+    /// </summary>
+    public CoinState Recording(CoinEntry entry, int capacity)
+    {
+        var bill = (Bill ?? []).ToList();
+        bill.Add(entry);
+        while (capacity > 0 && bill.Count > capacity) bill.RemoveAt(0);
+        return this with { Bill = bill };
+    }
 
     /// <summary>How many of one thing the purse currently holds. Zero when it holds none.</summary>
     public int CountOf(string item) =>
