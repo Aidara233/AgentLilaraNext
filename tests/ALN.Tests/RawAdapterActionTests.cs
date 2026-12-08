@@ -192,50 +192,79 @@ public sealed class RawAdapterActionTests
     }
 
     [Fact]
-    public async Task An_agent_creates_an_instance_but_does_not_get_to_name_how_deep_its_raw_door_is()
+    public async Task A_door_is_a_delegation_so_a_caller_may_name_its_own_level_and_no_deeper()
     {
-        // 2026-11-16：门的深度是部署的决定，所以写它的那一半不是建实例的人那一半。在此之前，一个 agent 叫
-        // adapters.create 时自己把 rawAccess 写成 agent（或把某个动词点名成 agent），就能把本来是 operator 的
-        // 动词拉到自己这个等级——"模型能调哪些平台动作"由模型回答。同一个调用者能给自己放水的那道礼仪，不是礼仪。
+        // 2026-11-16 定（用户裁定，读法 A）：新建实例时可以授出一扇门，但**不得比自己深**。agent 写 "agent" 是
+        // 授出自己的等级、没有别人因此拿到比调用者更大的权柄（这一条与 sessions.create{level}、identity.people.level、
+        // 脚本 tool.access 同一条规矩，见 I-41）；写 "operator" 则是在描述一扇只有比自己更深的人才进得去的门——
+        // 那是"往上"，不是"往外"。改一台**已存在**的实例只能收窄，眼下没有那个动词（spec 由人改 module.json），
+        // 规则记在 I-41 里，等 save 动词出现那天再生效。
         var (plane, manager) = SetUpForCreate(spec => new RawFileAdapter(spec));
 
+        // 比自己深：denied（不是 invalid——动词你叫得，问题在于你授出的深度）。
         foreach (var named in new object[]
                  {
-                     new { type = "adapter.file", instance = "test-1", rawAccess = "agent" },
-                     new { type = "adapter.file", instance = "test-1", rawActions = new { get_group_list = "agent" } }
+                     new { type = "adapter.file", instance = "test-1", rawAccess = "operator" },
+                     new { type = "adapter.file", instance = "test-1", rawActions = new { set_group_ban = "full" } }
                  })
         {
             var refused = await plane.InvokeAsync(At(AccessLevel.Agent, "model"), AdapterActions.Create,
                 JsonSerializer.SerializeToElement(named), default);
-            // Denied, not Invalid: the verb exists and the caller may call it — what it may not do is answer this question.
             Assert.Equal(ErrorCode.Denied, refused.Error!.Code);
-            Assert.Contains("rawActions", refused.Error.Message);
-            Assert.Contains("operator", refused.Error.Message);
+            Assert.Contains("deeper than the caller", refused.Error.Message);
+            Assert.Contains("at or below your own", refused.Error.Message);
         }
         Assert.Empty(manager.List());
 
-        // Without the two fields the same caller gets an instance, and the raw path stays where silence puts it: full,
-        // so nothing is reachable at agent level. "It runs" and "it may act on the platform" are different questions.
-        var created = await plane.InvokeAsync(At(AccessLevel.Agent, "model"), AdapterActions.Create,
-            JsonSerializer.SerializeToElement(new { type = "adapter.file", instance = "test-1" }), default);
-        Assert.True(created.Ok, created.Error?.Message);
-        var closed = await plane.InvokeAsync(At(AccessLevel.Agent, "model"), AdapterActions.Raw,
+        // 自己的等级：可以授出，而且这就是那条被有意重开的路径——模型给自己建的实例开一扇自己进得去的门。
+        var own = await plane.InvokeAsync(At(AccessLevel.Agent, "model"), AdapterActions.Create,
+            JsonSerializer.SerializeToElement(new { type = "adapter.file", instance = "test-1", rawAccess = "agent" }), default);
+        Assert.True(own.Ok, own.Error?.Message);
+        var open = await plane.InvokeAsync(At(AccessLevel.Agent, "model"), AdapterActions.Raw,
             Args("adapter.file#test-1", "get_group_list"), default);
+        Assert.True(open.Ok, open.Error?.Message);
+
+        // 点名的动词按自己的等级：被点名的那一条可调，没被点名的仍落在门（缺省 full）上。
+        var listed = await plane.InvokeAsync(At(AccessLevel.Agent, "model"), AdapterActions.Create,
+            JsonSerializer.SerializeToElement(new
+            {
+                type = "adapter.file", instance = "test-4", rawActions = new { get_group_list = "agent" }
+            }), default);
+        Assert.True(listed.Ok, listed.Error?.Message);
+        Assert.True((await plane.InvokeAsync(At(AccessLevel.Agent, "model"), AdapterActions.Raw,
+            Args("adapter.file#test-4", "get_group_list"), default)).Ok);
+        var unnamed = await plane.InvokeAsync(At(AccessLevel.Agent, "model"), AdapterActions.Raw,
+            Args("adapter.file#test-4", "set_group_ban"), default);
+        Assert.Equal(ErrorCode.Denied, unnamed.Error!.Code);
+
+        // 两个字段都不写：门停在 full，agent 什么都调不了——沉默仍是最严的读法。
+        var silent = await plane.InvokeAsync(At(AccessLevel.Agent, "model"), AdapterActions.Create,
+            JsonSerializer.SerializeToElement(new { type = "adapter.file", instance = "test-2" }), default);
+        Assert.True(silent.Ok, silent.Error?.Message);
+        var closed = await plane.InvokeAsync(At(AccessLevel.Agent, "model"), AdapterActions.Raw,
+            Args("adapter.file#test-2", "get_group_list"), default);
         Assert.Equal(ErrorCode.Denied, closed.Error!.Code);
 
-        // A key that is present but says nothing is not a decision: an empty rawActions is "no exceptions", not "here
-        // is my door", and a client that always sends the field should not have to strip it.
+        // 键在、但什么也没说（空对象）不是一次决定：一个老是发这个字段的客户端不该为此去删字段。
         var empty = await plane.InvokeAsync(At(AccessLevel.Agent, "model"), AdapterActions.Create,
             JsonSerializer.SerializeToElement(new { type = "adapter.file", instance = "test-3", rawActions = new { } }), default);
         Assert.True(empty.Ok, empty.Error?.Message);
 
-        // And a person still writes it: the same two fields, at a level the door can be opened from.
-        var byPerson = await plane.InvokeAsync(At(AccessLevel.Operator, "admin"), AdapterActions.Create,
-            JsonSerializer.SerializeToElement(new { type = "adapter.file", instance = "test-2", rawAccess = "agent" }), default);
-        Assert.True(byPerson.Ok, byPerson.Error?.Message);
-        var open = await plane.InvokeAsync(At(AccessLevel.Agent, "model"), AdapterActions.Raw,
-            Args("adapter.file#test-2", "get_group_list"), default);
-        Assert.True(open.Ok, open.Error?.Message);
+        // 人这一侧照旧：operator 与 full 都能授出 ≤ 自己的等级（full 写 agent 就是"平级或更低"里的更低）。
+        var byOperator = await plane.InvokeAsync(At(AccessLevel.Operator, "admin"), AdapterActions.Create,
+            JsonSerializer.SerializeToElement(new { type = "adapter.file", instance = "test-5", rawAccess = "agent" }), default);
+        Assert.True(byOperator.Ok, byOperator.Error?.Message);
+        Assert.True((await plane.InvokeAsync(At(AccessLevel.Agent, "model"), AdapterActions.Raw,
+            Args("adapter.file#test-5", "get_group_list"), default)).Ok);
+
+        var byFull = await plane.InvokeAsync(At(AccessLevel.Full, "kernel"), AdapterActions.Create,
+            JsonSerializer.SerializeToElement(new { type = "adapter.file", instance = "test-6", rawAccess = "agent" }), default);
+        Assert.True(byFull.Ok, byFull.Error?.Message);
+
+        // 而 full 也不能授出比自己深的——"更深"在 full 这里没有东西可写，所以它只能写 full；写 agent/operator 是往低。
+        var deepest = await plane.InvokeAsync(At(AccessLevel.Agent, "model"), AdapterActions.Create,
+            JsonSerializer.SerializeToElement(new { type = "adapter.file", instance = "test-7", rawAccess = "full" }), default);
+        Assert.Equal(ErrorCode.Denied, deepest.Error!.Code);
     }
 
     /// <summary>An adapter that implements nothing extra — the shape a platform with no raw verbs has.</summary>

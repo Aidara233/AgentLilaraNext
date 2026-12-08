@@ -58,18 +58,17 @@ public sealed partial class AdapterManager
             if (!registered.Ok) return registered;
         }
 
-        // Creating an instance is a model's own work; writing down the depth of the raw door inside it is not.
+        // Creating an instance hands out a door, and a door is a delegation: what a caller writes down may not be deeper
+        // than the caller itself (I-26/I-41). An agent may therefore name "agent" — its own level, so nobody gains more
+        // reach than the caller has — and may not name "operator" or "full", which is the whole point of the cap.
         //
-        // rawActions / rawAccess decide which of the platform's own verbs a model may call at all, and that is a
-        // deployment's decision — the kind that gets written into a file somebody reads (docs/07 §9, I-30). Until
-        // 2026-11-16 an agent-level caller could name them itself while creating, which made the door exactly as deep as
-        // the caller wanted it: "which verbs a model may call" was answered by the model. A ceremony that the same
-        // caller can lower for itself is not a ceremony.
+        // Until 2026-11-16 this verb took no actor at all, so it would have accepted any value: the check lived nowhere
+        // and a caller could have named a door shallower than itself *and* deeper, which are two different mistakes.
+        // Making it an AuthorizedActionHandler is what gives the comparison an authority to compare with.
         //
-        // So this verb takes the actor, and below operator the two fields are refused rather than quietly replaced by
-        // defaults: a spec that does not say what it does is worse than a refusal that says why. An adapter created
-        // without them keeps the door at full with no exceptions, which is the strict reading — it runs, and its raw
-        // path stays a person's.
+        // The other half — rewriting a door that already exists — has no verb here yet (an instance is created once and
+        // its spec is changed by a person editing module.json), so "改写只能收窄" is recorded in I-41 as a rule that
+        // applies the day a save verb appears, not as something this handler can enforce today.
         var created = plane.Register(
             new(AdapterActions.Create, "Create one adapter instance from its own arguments. " + ToolHint
                     + " The instance is named by the caller, or after its type with a fresh suffix.",
@@ -82,8 +81,8 @@ public sealed partial class AdapterManager
                   "account":{"type":"string","description":"Account id on that platform. Default: the instance name."},
                   "direction":{"type":"string","enum":["inbound","outbound","both"],"description":"Which half may be used. Default both."},
                   "settings":{"type":"object","description":"Flat string map owned by the adapter type. Optional."},
-                  "rawActions":{"type":"object","description":"Operator (L1) and above only. The platform's own verbs this instance will pass through, and the level each may be called at: {\"get_group_list\":\"agent\",\"set_group_ban\":\"operator\"}. Omitted = the door's level below applies. Optional."},
-                  "rawAccess":{"type":"string","enum":["agent","operator","full"],"description":"Operator (L1) and above only. The level every verb rawActions does not name sits at. Default full — the strictest reading of silence. Optional."}},
+                  "rawActions":{"type":"object","description":"The platform's own verbs this instance will pass through, and the level each may be called at: {\"get_group_list\":\"agent\",\"set_group_ban\":\"operator\"}. No level may be deeper than your own (a model may name \"agent\" only). Omitted = the door's level below applies. Optional."},
+                  "rawAccess":{"type":"string","enum":["agent","operator","full"],"description":"The level every verb rawActions does not name sits at. Default full — the strictest reading of silence. No level may be deeper than your own. Optional."}},
                  "required":["type"],"additionalProperties":false}
                 """, Subject: "instance"),
             CreateAdapterAsync);
@@ -171,21 +170,6 @@ public sealed partial class AdapterManager
     }
 
     /// <summary>
-    /// Whether the arguments name how deep the raw door sits. A key that is present but says nothing — <c>{}</c>, null —
-    /// is not a name, so the caller is not refused for having sent it; a client that always sends the field is normal.
-    /// </summary>
-    private static bool NamesTheDoor(JsonElement arguments)
-    {
-        if (arguments.ValueKind != JsonValueKind.Object) return false;
-        if (arguments.TryGetProperty("rawAccess", out var access) &&
-            access.ValueKind is JsonValueKind.String or JsonValueKind.Number)
-            return true;
-        return arguments.TryGetProperty("rawActions", out var actions) &&
-               actions.ValueKind == JsonValueKind.Object &&
-               actions.EnumerateObject().Any();
-    }
-
-    /// <summary>
     /// Creates one adapter from a form's worth of arguments.
     ///
     /// The address is built from the type and the instance name, never from an argument that spells it out (see
@@ -229,20 +213,9 @@ public sealed partial class AdapterManager
         var settings = arguments.ReadTextMap("settings", out var settingsError);
         if (settingsError is not null) return Result<JsonElement>.Failure(settingsError);
 
-        // The door's depth, when the caller named one. This is the one part of a create that is not the caller's own
-        // work: it answers "which of the platform's verbs may a model reach here", and a caller that can answer that for
-        // itself can open the door a person closed (docs/07 §9.1, I-30). Refused rather than clamped — an instance whose
-        // spec silently says something other than what the call said is a spec nobody can reason about later.
-        //
-        // A field that is present but says nothing ("rawActions": {} or null) is not a decision, and is not refused:
-        // a client that always sends the key should not be made to strip it to create an instance.
-        if (actor.Level < AccessLevel.Operator && NamesTheDoor(arguments))
-            return Result<JsonElement>.Failure(new(ErrorCode.Denied,
-                $"{AccessLevels.Describe(actor.Level)} may create an adapter, but not name its raw door: rawAccess and "
-                + $"rawActions are {AccessLevels.Describe(AccessLevel.Operator)} work, because they decide which of the "
-                + "platform's own verbs a model may call. Leave both out and the door stays at full (no verb reachable "
-                + "at your level); a person can open it afterwards by writing those two fields into the instance's spec.",
-                null, false));
+        // The door's depth is data, and it is a delegation: the two fields below are parsed first and checked against the
+        // caller's own level afterwards, so a malformed value answers "invalid" and a too-deep one answers "denied" —
+        // two answers a caller acts on differently.
 
         // The platform verbs this instance will pass through, and how deep each sits. Written here rather than derived:
         // which of OneBot's actions a model may call is a decision, and a decision belongs in a file somebody reads.
@@ -263,13 +236,36 @@ public sealed partial class AdapterManager
         // The door's level for this instance. Full unless asked otherwise: the raw path is a convenience, so its default is
         // the deepest level, and a configuration can only lower it.
         var rawAccess = AccessLevel.Full;
+        var namedRawAccess = false;
         if (arguments.TryReadText("rawAccess", out var rawAccessText) && rawAccessText.Trim().Length > 0)
         {
             if (!Enum.TryParse<AccessLevel>(rawAccessText.Trim(), ignoreCase: true, out rawAccess) ||
                 !Enum.IsDefined(rawAccess))
                 return Result<JsonElement>.Failure(new(ErrorCode.Invalid,
                     $"adapters.create 'rawAccess' must be agent, operator or full, not '{rawAccessText}'."));
+            namedRawAccess = true;
         }
+
+        // A door is a delegation, so nothing written down here may be deeper than the caller itself (I-26, I-41): "agent"
+        // from a model grants its own level and no more — nobody ends up with more reach than the caller had — while
+        // "operator" from a model would describe a door only somebody deeper than the model could walk through, which is
+        // up rather than down. Refused rather than clamped: a spec that silently says something other than what the call
+        // said is a spec nobody can reason about afterwards.
+        //
+        // Only what the caller named is checked. A field left out means the defaults, and the default door is full —
+        // deeper than an agent, so silence stays the strict reading.
+        foreach (var named in rawActions)
+        {
+            if (named.Value > actor.Level) return Overreach(named.Key, named.Value);
+        }
+        if (namedRawAccess && rawAccess > actor.Level) return Overreach("rawAccess", rawAccess);
+
+        Result<JsonElement> Overreach(string what, AccessLevel written) =>
+            Result<JsonElement>.Failure(new(ErrorCode.Denied,
+                $"{what} was written at {AccessLevels.Describe(written)}, deeper than the caller "
+                + $"({AccessLevels.Describe(actor.Level)}): a door is a delegation, and a level may only be given away at "
+                + "or below your own. Name your own level or one shallower; leaving both fields out keeps the door at full, "
+                + "which nobody at your level can walk through.", null, false));
 
         var spec = new AdapterSpec(address.Value, new AdapterDescriptor(platform, account, direction), type, settings,
             rawActions.Count > 0 ? rawActions : null, rawAccess);
