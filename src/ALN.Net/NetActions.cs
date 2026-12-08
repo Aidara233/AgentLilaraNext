@@ -68,29 +68,6 @@ public static class NetActions
                 return ValueTask.FromResult(Result<JsonElement>.Success(One(target)));
             }),
 
-            (new(Set, "Add a target, or change one that already exists. Fields left out keep their current value; "
-                    + "'secret' set to *** keeps the stored credential. Applied to the running process first, then "
-                    + "written to net/targets.json — so a file that cannot be written leaves a change that works now "
-                    + "and not after a restart, which the answer says out loud.",
-                Capabilities.NetControl, true,
-                ParamsJson: """
-                {"type":"object","properties":{
-                  "name":{"type":"string","description":"The target's name: one word, used by every fetch."},
-                  "create":{"type":"boolean","description":"Required to add a name that does not exist yet."},
-                  "base":{"type":"string","description":"Absolute http(s) URL, scheme and host only — e.g. https://example.com. Required when creating."},
-                  "methods":{"type":"array","items":{"type":"string"},"description":"Allowed methods. Default GET, HEAD."},
-                  "paths":{"type":"array","items":{"type":"string"},"description":"Path prefixes, each starting with /. Omit to allow any path on this target."},
-                  "headers":{"type":"array","items":{"type":"string"},"description":"Request headers a caller may set. Default none."},
-                  "maxBytes":{"type":"integer","minimum":1,"maximum":8388608},
-                  "timeoutSeconds":{"type":"integer","minimum":1,"maximum":600},
-                  "callsPerMinute":{"type":"integer","minimum":1,"maximum":100000},
-                  "maxConcurrent":{"type":"integer","minimum":1,"maximum":64},
-                  "allowPrivate":{"type":"boolean","description":"Whether this target may resolve to loopback or a private address. Default false."},
-                  "followRedirects":{"type":"boolean","description":"Default false. A redirect leaves the address this target names."},
-                  "secret":{"type":"string","description":"A credential to send as Authorization: Bearer. *** keeps the stored one; an empty string removes it."}},
-                 "required":["name"],"additionalProperties":false}
-                """, Subject: "name"), (arguments, ct) => SetAsync(arguments, net, editing, secrets, targetFilePath, ct)),
-
             (new(Remove, "Forget a target. Calls already in flight finish; the name stops resolving for new ones. Its "
                     + "stored credential is left alone — removing a name should not silently destroy a key somebody may "
                     + "still be using.",
@@ -133,6 +110,37 @@ public static class NetActions
             var registered = plane.Register(descriptor, handler);
             if (!registered.Ok) return registered;
         }
+
+        // 写一条 target 要带两个身份之外的东西：谁能被这个进程访问（人不管，按用户裁定随它去），以及**那把钥匙落在
+        // 哪儿**。后者是唯一需要看的（2026-11-16 用户裁定：只有密钥类要管，模型手里有钥匙就随它去）。所以这一个动词
+        // 收 actor：密钥留在原处、目的地却换了，等于让一个不持有钥匙的调用者用别人的钥匙——不是"放宽了边界"，
+        // 是"用了不属于它的东西"。
+        var set = plane.Register(
+            new(Set, "Add a target, or change one that already exists. Fields left out keep their current value; "
+                    + "'secret' set to *** keeps the stored credential. Applied to the running process first, then "
+                    + "written to net/targets.json — so a file that cannot be written leaves a change that works now "
+                    + "and not after a restart, which the answer says out loud. Keeping somebody else's credential and "
+                    + "moving its destination is a person's change: bring your own 'secret' and it is yours to move.",
+                Capabilities.NetControl, true,
+                ParamsJson: """
+                {"type":"object","properties":{
+                  "name":{"type":"string","description":"The target's name: one word, used by every fetch."},
+                  "create":{"type":"boolean","description":"Required to add a name that does not exist yet."},
+                  "base":{"type":"string","description":"Absolute http(s) URL, scheme and host only — e.g. https://example.com. Required when creating."},
+                  "methods":{"type":"array","items":{"type":"string"},"description":"Allowed methods. Default GET, HEAD."},
+                  "paths":{"type":"array","items":{"type":"string"},"description":"Path prefixes, each starting with /. Omit to allow any path on this target."},
+                  "headers":{"type":"array","items":{"type":"string"},"description":"Request headers a caller may set. Default none."},
+                  "maxBytes":{"type":"integer","minimum":1,"maximum":8388608},
+                  "timeoutSeconds":{"type":"integer","minimum":1,"maximum":600},
+                  "callsPerMinute":{"type":"integer","minimum":1,"maximum":100000},
+                  "maxConcurrent":{"type":"integer","minimum":1,"maximum":64},
+                  "allowPrivate":{"type":"boolean","description":"Whether this target may resolve to loopback or a private address. Default false."},
+                  "followRedirects":{"type":"boolean","description":"Default false. A redirect leaves the address this target names."},
+                  "secret":{"type":"string","description":"A credential to send as Authorization: Bearer. *** keeps the stored one; an empty string removes it."}},
+                 "required":["name"],"additionalProperties":false}
+                """, Subject: "name"),
+            (actor, arguments, ct) => SetAsync(actor, arguments, net, editing, secrets, targetFilePath, ct));
+        if (!set.Ok) return set;
         return Result.Success();
     }
 
@@ -171,7 +179,7 @@ public static class NetActions
         }, Web));
     }
 
-    private static async ValueTask<Result<JsonElement>> SetAsync(JsonElement arguments, INetAccess net,
+    private static async ValueTask<Result<JsonElement>> SetAsync(Actor actor, JsonElement arguments, INetAccess net,
         INetTargetEditing editing, ISecretStore? secrets, string targetFilePath, CancellationToken cancellationToken)
     {
         if (!Text(arguments, "name", out var name))
@@ -243,6 +251,7 @@ public static class NetActions
         // would fail much later with a message about authentication.
         var secret = existing?.SecretRef;
         var secretNote = (string?)null;
+        var suppliedOwnSecret = false;
         if (arguments.TryGetProperty("secret", out var secretElement) && secretElement.ValueKind != JsonValueKind.Null)
         {
             if (secretElement.ValueKind != JsonValueKind.String)
@@ -265,8 +274,24 @@ public static class NetActions
                 var stored = await secrets.PutAsync(name, System.Text.Encoding.UTF8.GetBytes(value), cancellationToken);
                 if (!stored.Ok) return Result<JsonElement>.Failure(stored.Error!);
                 secret = name;
+                suppliedOwnSecret = true;
                 secretNote = "credential written";
             }
+        }
+
+        // 密钥留在原处、目的地却换了——这不属于"这个进程能去哪儿"（按用户 2026-11-16 的裁定，那一层随它去），
+        // 属于"用了不持有的钥匙"。放行的只有两种：这次调用自己带来了明文（钥匙于是归它），或者调用者本来就是个
+        // 人（operator 及以上）。`"secret": ""` 永远放行——那是在**放下**钥匙，不是在用它。
+        if (actor.Level < AccessLevel.Operator && !suppliedOwnSecret && secret is { } borrowed && existing is { } held)
+        {
+            var sameDestination = string.Equals(baseUri.ToString(), held.Base.ToString(), StringComparison.Ordinal);
+            var openedPrivate = policy.AllowPrivate && !held.Policy.AllowPrivate;
+            if (!sameDestination || openedPrivate)
+                return Result<JsonElement>.Failure(new(ErrorCode.Denied,
+                    $"{name} carries the credential '{borrowed}', and this call kept it instead of supplying one. A "
+                    + "credential the caller does not hold may not be pointed somewhere new: bring your own 'secret' "
+                    + "(then it is yours to send wherever you like) or have a person move it. Dropping it is always "
+                    + "allowed (\"secret\": \"\").", null, false));
         }
 
         var replaced = editing.Replace(new NetTarget(name, baseUri, policy, secret), allowCreate: create);

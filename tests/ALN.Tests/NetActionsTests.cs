@@ -260,6 +260,56 @@ public sealed class NetActionsTests : IDisposable
             action => Assert.False(string.IsNullOrWhiteSpace(action.ParamsJson)));
     }
 
+    [Fact]
+    public async Task A_borrowed_credential_cannot_be_pointed_somewhere_new()
+    {
+        // 2026-11-16 用户裁定：能连去哪儿不管（模型手里有钥匙就随它去），**只有密钥类要管**。于是这里唯一拦的是
+        // 一种形状：`***`（沿用文件里那把钥匙）+ 换目的地/开私网。那等于让一个不持有钥匙的调用者用别人的钥匙。
+        var (plane, net, secrets, _) = Build();
+
+        Assert.True((await plane.InvokeAsync(Operator, NetActions.Set, Json("""
+        {"name":"api","create":true,"base":"https://a.example.com","secret":"the-key"}
+        """), default)).Ok);
+
+        foreach (var moved in new[]
+                 {
+                     // 换地址，钥匙留着。
+                     """{"name":"api","base":"https://b.example.com","secret":"***"}""",
+                     // 地址不动、但把私网打开：同一个名字可以解析到别的地方，等于换了目的地。
+                     """{"name":"api","allowPrivate":true}"""
+                 })
+        {
+            var refused = await plane.InvokeAsync(Model, NetActions.Set, Json(moved), default);
+            Assert.Equal(ErrorCode.Denied, refused.Error!.Code);
+            Assert.Contains("credential", refused.Error.Message);
+        }
+
+        // 拒绝是拒绝：运行中的那条没被改，文件也没被写。
+        Assert.Equal("https://a.example.com/", net.Describe("api")!.Base.ToString());
+        Assert.False(net.Describe("api")!.Policy.AllowPrivate);
+
+        // 不动目的地的那半仍然是模型的活（这条路本来就是 agent 级）。
+        var narrowed = await plane.InvokeAsync(Model, NetActions.Set, Json("""
+        {"name":"api","paths":["/v1"],"methods":["GET"],"secret":"***"}
+        """), default);
+        Assert.True(narrowed.Ok, narrowed.Error?.Message);
+
+        // 自己带来的钥匙，就是自己的：地址随它挑。
+        var own = await plane.InvokeAsync(Model, NetActions.Set, Json("""
+        {"name":"api","base":"https://b.example.com","secret":"my-own-key"}
+        """), default);
+        Assert.True(own.Ok, own.Error?.Message);
+        Assert.Equal("https://b.example.com/", net.Describe("api")!.Base.ToString());
+
+        // 放下钥匙任何时候都允许——那是在松手，不是在用它。
+        var dropped = await plane.InvokeAsync(Model, NetActions.Set, Json("""
+        {"name":"api","base":"https://c.example.com","secret":""}
+        """), default);
+        Assert.True(dropped.Ok, dropped.Error?.Message);
+        Assert.Null(net.Describe("api")!.SecretRef);
+        Assert.Equal("https://c.example.com/", net.Describe("api")!.Base.ToString());
+    }
+
     private sealed class SilentAudit : IAuditSink
     {
         public ValueTask AppendAsync(AuditRecord record, CancellationToken cancellationToken) => ValueTask.CompletedTask;

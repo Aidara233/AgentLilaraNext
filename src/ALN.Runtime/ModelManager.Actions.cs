@@ -48,22 +48,6 @@ public sealed partial class ModelManager
                 Capabilities.ModelsRead, false, ParamsJson: ProviderArgs(), Subject: "address"),
                 (arguments, ct) => ReadProviderAsync(arguments, store, ct)),
 
-            (new(ModelActions.ProviderSave, "Write a provider instance's configuration. A *** value means \"keep the "
-                    + "stored one\"; applies now when the provider is not running, else on restart.", Capabilities.ModelsControl, true,
-                ParamsJson: """
-                {"type":"object","properties":{
-                  "address":{"type":"string","description":"provider instance, e.g. model.openai-chat#main"},
-                  "category":{"type":"string","description":"Alternative to address: the provider's category."},
-                  "instance":{"type":"string","description":"Alternative to address: the instance name."},
-                  "configuration":{"type":"object","description":"Provider configuration; *** keeps the stored value."},
-                  "profiles":{"type":"array","items":{"type":"object","properties":{
-                    "id":{"type":"string"},"model":{"type":"string"},"defaultSampling":{"type":"object"},
-                    "contextWindow":{"type":"integer","minimum":1,"description":"Tokens one request may carry for this profile. Omit and a Session plans against 128k."}},
-                    "required":["id","model"]}},
-                  "enabled":{"type":"boolean","description":"Default true."}},
-                 "required":["configuration"],"additionalProperties":false}
-                """, Subject: "address"), (arguments, ct) => SaveProviderAsync(arguments, store, ct)),
-
             (new(ModelActions.ProviderDestroy, "Destroy a provider instance and delete its configuration file. Refused "
                     + "while a profile still points at it: a profile with no provider fails at the next turn instead. "
                     + "drainSeconds waits for in-flight calls before giving up, instead of refusing immediately.",
@@ -116,6 +100,30 @@ public sealed partial class ModelManager
             var registered = plane.Register(descriptor, handler);
             if (!registered.Ok) return registered;
         }
+
+        // 写一台供应商的配置要带 actor，理由与 `net.targets.set` 同一条（用户 2026-11-16 裁定：只有密钥类要管）：
+        // `***` 的意思是"沿用文件里那把钥匙"，而 `endpoint` 是它会被送到哪儿。两手都在自己的手里写着，
+        // 等于一个不持有钥匙的调用者用别人的钥匙——所以要带人。改了配置、同时自己也带了明文密钥，那把钥匙归它，随便。
+        var saved = plane.Register(
+            new(ModelActions.ProviderSave, "Write a provider instance's configuration. A *** value means \"keep the "
+                    + "stored one\"; applies now when the provider is not running, else on restart. Keeping somebody "
+                    + "else's credential while changing anything about where it goes is a person's change: bring your "
+                    + "own key and it is yours.", Capabilities.ModelsControl, true,
+                ParamsJson: """
+                {"type":"object","properties":{
+                  "address":{"type":"string","description":"provider instance, e.g. model.openai-chat#main"},
+                  "category":{"type":"string","description":"Alternative to address: the provider's category."},
+                  "instance":{"type":"string","description":"Alternative to address: the instance name."},
+                  "configuration":{"type":"object","description":"Provider configuration; *** keeps the stored value."},
+                  "profiles":{"type":"array","items":{"type":"object","properties":{
+                    "id":{"type":"string"},"model":{"type":"string"},"defaultSampling":{"type":"object"},
+                    "contextWindow":{"type":"integer","minimum":1,"description":"Tokens one request may carry for this profile. Omit and a Session plans against 128k."}},
+                    "required":["id","model"]}},
+                  "enabled":{"type":"boolean","description":"Default true."}},
+                 "required":["configuration"],"additionalProperties":false}
+                """, Subject: "address"),
+            (actor, arguments, ct) => SaveProviderAsync(actor, arguments, store, ct));
+        if (!saved.Ok) return saved;
         return Result.Success();
     }
 
@@ -127,6 +135,52 @@ public sealed partial class ModelManager
           "instance":{"type":"string","description":"Alternative: the instance name."}},
          "additionalProperties":false}
         """;
+
+    /// <summary>
+    /// Whether the caller brought a credential of its own: a secret-looking field whose value is a string and is not
+    /// the placeholder. That is the one thing that makes a save "yours to make" — the key travels with the caller.
+    /// </summary>
+    private static bool SuppliesSecret(JsonElement configuration)
+    {
+        if (configuration.ValueKind != JsonValueKind.Object) return false;
+        foreach (var property in configuration.EnumerateObject())
+        {
+            if (ModelSecrets.LooksSecret(property.Name) && property.Value.ValueKind == JsonValueKind.String &&
+                property.Value.GetString() != ModelSecrets.Placeholder) return true;
+            if (SuppliesSecret(property.Value)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>Whether a stored configuration carries a credential at all — the thing a caller may not borrow.</summary>
+    private static bool CarriesSecret(JsonElement configuration)
+    {
+        if (configuration.ValueKind != JsonValueKind.Object) return false;
+        foreach (var property in configuration.EnumerateObject())
+        {
+            if (ModelSecrets.LooksSecret(property.Name) && property.Value.ValueKind == JsonValueKind.String &&
+                property.Value.GetString() is { Length: > 0 }) return true;
+            if (CarriesSecret(property.Value)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Whether the only differences between what would be written and what is written are credential fields. A credential
+    /// is a value, not a place: replacing it is allowed, moving everything around it is not.
+    /// </summary>
+    private static bool OnlySecretFieldsChanged(JsonElement merged, JsonElement stored)
+    {
+        if (merged.ValueKind != JsonValueKind.Object || stored.ValueKind != JsonValueKind.Object) return false;
+        foreach (var property in merged.EnumerateObject())
+        {
+            if (ModelSecrets.LooksSecret(property.Name)) continue;
+            if (!stored.TryGetProperty(property.Name, out var previous)) return false;
+            if (!JsonElement.DeepEquals(property.Value, previous) && !OnlySecretFieldsChanged(property.Value, previous))
+                return false;
+        }
+        return true;
+    }
 
     /// <summary>
     /// A profile's declared window, or null when nobody declared one. A value that is present but unusable is refused
@@ -256,7 +310,7 @@ public sealed partial class ModelManager
         }));
     }
 
-    private async ValueTask<Result<JsonElement>> SaveProviderAsync(JsonElement arguments, IModelInstanceStore? store,
+    private async ValueTask<Result<JsonElement>> SaveProviderAsync(Actor actor, JsonElement arguments, IModelInstanceStore? store,
         CancellationToken ct)
     {
         if (store is null) return Result<JsonElement>.Failure(new(ErrorCode.Unavailable, "No model instance store is configured."));
@@ -271,6 +325,18 @@ public sealed partial class ModelManager
         var merged = existing.Value is null
             ? configuration
             : ModelSecrets.Restore(configuration, existing.Value.Configuration);
+
+        // 密钥留在文件里、别的字段却被改了——按用户 2026-11-16 的裁定，只有"密钥类"要管：这等于让一个不持有那把钥匙的
+        // 调用者拿别人的钥匙去用（`endpoint` 是它会被送到哪儿）。放行两种：自己带了明文密钥（钥匙归它），或者调用者
+        // 本来就是个（operator 及以上）。"只有密钥字段变了"是允许的——那是在换钥匙，不是搬别人的钥匙。
+        if (existing.Value is { } prior && CarriesSecret(prior.Configuration) && !SuppliesSecret(configuration) &&
+            actor.Level < AccessLevel.Operator &&
+            !OnlySecretFieldsChanged(merged, prior.Configuration))
+            return Result<JsonElement>.Failure(new(ErrorCode.Denied,
+                $"{named.Value.Address} holds a credential this call kept (***). A credential the caller does not hold "
+                + "may not be moved or paired with new settings: send your own key in 'configuration' (then it is yours "
+                + "to point anywhere) or have a person edit this provider. Changing only the credential itself is always "
+                + "allowed.", null, false));
 
         var profiles = existing.Value?.Profiles;
         if (arguments.TryGetProperty("profiles", out var profileItems))

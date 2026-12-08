@@ -245,6 +245,71 @@ public sealed class ModelConfigurationTests : IDisposable
         Assert.Equal(64_000, declared.EffectiveContextWindow);
     }
 
+    [Fact]
+    public async Task A_provider_key_cannot_be_moved_by_a_caller_that_does_not_hold_it()
+    {
+        // 2026-11-16 用户裁定：能连去哪儿不管，**只有密钥类要管**。`models.provider.save` 里 `apiKey: "***"` 的意思是
+        // "沿用文件里那把钥匙"，而 `endpoint` 是它会被送到哪儿；两个都由一个不持有钥匙的调用者随手写，就是拿别人的
+        // 钥匙去用。所以这里拦住的是那一种组合，不是"改配置"本身。
+        var store = new FileModelInstanceStore(_root, Types());
+        Assert.True((await store.SaveAsync("model.openai-chat#one",
+            new ModelInstanceSpec(Json("""{"apiKey":"sk-real","endpoint":"https://a.example.com"}"""), []), default)).Ok);
+
+        var manager = new ModelManager();
+        Assert.True(manager.RegisterFactory("test", new OpenAiShapeFactory()).Ok);
+        var plane = new ControlPlane(new SilentAudit(), NullSignalLog.Instance);
+        Assert.True(manager.RegisterActions(plane, store).Ok);
+
+        var model = new Actor("model", ActorKind.Model, [Actor.Any], AccessLevel.Agent);
+        var person = new Actor("admin", ActorKind.User, [Actor.Any], AccessLevel.Operator);
+
+        // 钥匙留着、目的地换掉：denied，而且什么都没写下来。
+        var refused = await plane.InvokeAsync(model, ModelActions.ProviderSave, Json("""
+        {"address":"model.openai-chat#one","configuration":{"apiKey":"***","endpoint":"https://b.example.com"}}
+        """), default);
+        Assert.Equal(ErrorCode.Denied, refused.Error!.Code);
+        var untouched = await store.ReadAsync("model.openai-chat#one", default);
+        Assert.Equal("https://a.example.com", untouched.Value!.Configuration.GetProperty("endpoint").GetString());
+        Assert.Equal("sk-real", untouched.Value.Configuration.GetProperty("apiKey").GetString());
+
+        // 自己带了钥匙：目的地随它挑（钥匙归它）。
+        var own = await plane.InvokeAsync(model, ModelActions.ProviderSave, Json("""
+        {"address":"model.openai-chat#one","configuration":{"apiKey":"sk-mine","endpoint":"https://b.example.com"}}
+        """), default);
+        Assert.True(own.Ok, own.Error?.Message);
+        Assert.Equal("https://b.example.com", (await store.ReadAsync("model.openai-chat#one", default))
+            .Value!.Configuration.GetProperty("endpoint").GetString());
+
+        // 人照样能搬：这是部署的事，operator 及以上不受这条约束。
+        var byPerson = await plane.InvokeAsync(person, ModelActions.ProviderSave, Json("""
+        {"address":"model.openai-chat#one","configuration":{"apiKey":"sk-mine","endpoint":"https://c.example.com"}}
+        """), default);
+        Assert.True(byPerson.Ok, byPerson.Error?.Message);
+    }
+
+    private sealed class OpenAiShapeFactory : IModelProviderFactory
+    {
+        public string TypeId => "model.openai-chat";
+        public ModelProviderDescriptor Describe { get; } = new("model.openai-chat", "model", "OpenAI shape", ModelCapabilities.None);
+        public ValueTask<Result<IModelProvider>> CreateAsync(ModelProviderSpec spec, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(Result<IModelProvider>.Success(new OpenAiShapeProvider(spec.Address)));
+    }
+
+    private sealed class OpenAiShapeProvider(Address address) : IModelProvider
+    {
+        public Address Address { get; } = address;
+        public ModuleId Id => new(Address.ToString());
+        public ModelProviderDescriptor Describe { get; } = new("model.openai-chat", "model", "OpenAI shape", ModelCapabilities.None);
+        public IAsyncEnumerable<ModelEvent> CompleteAsync(ModelRequest request, CancellationToken cancellationToken = default) => Empty();
+        private static async IAsyncEnumerable<ModelEvent> Empty() { await Task.Yield(); yield break; }
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed class SilentAudit : IAuditSink
+    {
+        public ValueTask AppendAsync(AuditRecord record, CancellationToken cancellationToken) => ValueTask.CompletedTask;
+    }
+
     private sealed class InstanceStubFactory : IModelProviderFactory
     {
         public string TypeId => "model.stub";
