@@ -47,19 +47,6 @@ public sealed partial class AdapterManager
                 ParamsJson: AddressArgs("The adapter to stop."), Subject: "address"),
                 (arguments, ct) => ChangeRunningAsync(arguments, ct, running: false)),
 
-            (new(AdapterActions.Create, "Create one adapter instance from its own arguments. " + ToolHint
-                    + " The instance is named by the caller, or after its type with a fresh suffix.", Capabilities.AdaptersControl, true,
-                ParamsJson: """
-                {"type":"object","properties":{
-                  "type":{"type":"string","description":"A concrete adapter type, e.g. adapter.file or adapter.qq."},
-                  "instance":{"type":"string","description":"The instance name. Default: a fresh suffix."},
-                  "platform":{"type":"string","description":"Platform id. Default: the type's own name (\"file\")."},
-                  "account":{"type":"string","description":"Account id on that platform. Default: the instance name."},
-                  "direction":{"type":"string","enum":["inbound","outbound","both"],"description":"Which half may be used. Default both."},
-                  "settings":{"type":"object","description":"Flat string map owned by the adapter type. Optional."},
-                  "rawActions":{"type":"object","description":"The platform's own verbs this instance will pass through, and the level each may be called at: {\"get_group_list\":\"agent\",\"set_group_ban\":\"operator\"}. Unlisted verbs are an operator's. Optional."}},
-                 "required":["type"],"additionalProperties":false}
-                """, Subject: "instance"), CreateAdapterAsync),
             (new(AdapterActions.Destroy, "Destroy one adapter instance and forget its spec. Its mailbox directory stays on "
                     + "disk: the mail in it is not the manager's to throw away.", Capabilities.AdaptersControl, true,
                 ParamsJson: AddressArgs("The adapter to destroy."), Subject: "address"), DestroyAdapterAsync)
@@ -70,6 +57,37 @@ public sealed partial class AdapterManager
             var registered = plane.Register(descriptor, handler);
             if (!registered.Ok) return registered;
         }
+
+        // Creating an instance is a model's own work; writing down the depth of the raw door inside it is not.
+        //
+        // rawActions / rawAccess decide which of the platform's own verbs a model may call at all, and that is a
+        // deployment's decision — the kind that gets written into a file somebody reads (docs/07 §9, I-30). Until
+        // 2026-11-16 an agent-level caller could name them itself while creating, which made the door exactly as deep as
+        // the caller wanted it: "which verbs a model may call" was answered by the model. A ceremony that the same
+        // caller can lower for itself is not a ceremony.
+        //
+        // So this verb takes the actor, and below operator the two fields are refused rather than quietly replaced by
+        // defaults: a spec that does not say what it does is worse than a refusal that says why. An adapter created
+        // without them keeps the door at full with no exceptions, which is the strict reading — it runs, and its raw
+        // path stays a person's.
+        var created = plane.Register(
+            new(AdapterActions.Create, "Create one adapter instance from its own arguments. " + ToolHint
+                    + " The instance is named by the caller, or after its type with a fresh suffix.",
+                Capabilities.AdaptersControl, true,
+                ParamsJson: """
+                {"type":"object","properties":{
+                  "type":{"type":"string","description":"A concrete adapter type, e.g. adapter.file or adapter.qq."},
+                  "instance":{"type":"string","description":"The instance name. Default: a fresh suffix."},
+                  "platform":{"type":"string","description":"Platform id. Default: the type's own name (\"file\")."},
+                  "account":{"type":"string","description":"Account id on that platform. Default: the instance name."},
+                  "direction":{"type":"string","enum":["inbound","outbound","both"],"description":"Which half may be used. Default both."},
+                  "settings":{"type":"object","description":"Flat string map owned by the adapter type. Optional."},
+                  "rawActions":{"type":"object","description":"Operator (L1) and above only. The platform's own verbs this instance will pass through, and the level each may be called at: {\"get_group_list\":\"agent\",\"set_group_ban\":\"operator\"}. Omitted = the door's level below applies. Optional."},
+                  "rawAccess":{"type":"string","enum":["agent","operator","full"],"description":"Operator (L1) and above only. The level every verb rawActions does not name sits at. Default full — the strictest reading of silence. Optional."}},
+                 "required":["type"],"additionalProperties":false}
+                """, Subject: "instance"),
+            CreateAdapterAsync);
+        if (!created.Ok) return created;
 
         // The platform's own verbs. Its level is decided per verb from the instance's own rawActions, which is why this one
         // takes the actor: the plane's gate can only compare against a number fixed in code, and the number here is a
@@ -153,13 +171,28 @@ public sealed partial class AdapterManager
     }
 
     /// <summary>
+    /// Whether the arguments name how deep the raw door sits. A key that is present but says nothing — <c>{}</c>, null —
+    /// is not a name, so the caller is not refused for having sent it; a client that always sends the field is normal.
+    /// </summary>
+    private static bool NamesTheDoor(JsonElement arguments)
+    {
+        if (arguments.ValueKind != JsonValueKind.Object) return false;
+        if (arguments.TryGetProperty("rawAccess", out var access) &&
+            access.ValueKind is JsonValueKind.String or JsonValueKind.Number)
+            return true;
+        return arguments.TryGetProperty("rawActions", out var actions) &&
+               actions.ValueKind == JsonValueKind.Object &&
+               actions.EnumerateObject().Any();
+    }
+
+    /// <summary>
     /// Creates one adapter from a form's worth of arguments.
     ///
     /// The address is built from the type and the instance name, never from an argument that spells it out (see
     /// <see cref="ActionArgs.BuildAddress"/>). The type is checked against the type tree here rather than only in the
     /// action, so a create from anywhere is judged the same way.
     /// </summary>
-    private async ValueTask<Result<JsonElement>> CreateAdapterAsync(JsonElement arguments, CancellationToken ct)
+    private async ValueTask<Result<JsonElement>> CreateAdapterAsync(Actor actor, JsonElement arguments, CancellationToken ct)
     {
         if (!arguments.TryReadText("type", out var typeId) || typeId.Trim().Length == 0)
             return Result<JsonElement>.Failure(new(ErrorCode.Invalid, "adapters.create requires 'type'."));
@@ -195,6 +228,21 @@ public sealed partial class AdapterManager
 
         var settings = arguments.ReadTextMap("settings", out var settingsError);
         if (settingsError is not null) return Result<JsonElement>.Failure(settingsError);
+
+        // The door's depth, when the caller named one. This is the one part of a create that is not the caller's own
+        // work: it answers "which of the platform's verbs may a model reach here", and a caller that can answer that for
+        // itself can open the door a person closed (docs/07 §9.1, I-30). Refused rather than clamped — an instance whose
+        // spec silently says something other than what the call said is a spec nobody can reason about later.
+        //
+        // A field that is present but says nothing ("rawActions": {} or null) is not a decision, and is not refused:
+        // a client that always sends the key should not be made to strip it to create an instance.
+        if (actor.Level < AccessLevel.Operator && NamesTheDoor(arguments))
+            return Result<JsonElement>.Failure(new(ErrorCode.Denied,
+                $"{AccessLevels.Describe(actor.Level)} may create an adapter, but not name its raw door: rawAccess and "
+                + $"rawActions are {AccessLevels.Describe(AccessLevel.Operator)} work, because they decide which of the "
+                + "platform's own verbs a model may call. Leave both out and the door stays at full (no verb reachable "
+                + "at your level); a person can open it afterwards by writing those two fields into the instance's spec.",
+                null, false));
 
         // The platform verbs this instance will pass through, and how deep each sits. Written here rather than derived:
         // which of OneBot's actions a model may call is a decision, and a decision belongs in a file somebody reads.

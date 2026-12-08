@@ -172,6 +172,72 @@ public sealed class RawAdapterActionTests
         Assert.Empty(adapter.Calls);
     }
 
+    /// <summary>One concrete type with a factory, so the verb that creates instances can be reached through the plane.</summary>
+    private sealed class FixedFactory(Func<AdapterSpec, IChatAdapter> build) : IAdapterFactory
+    {
+        public string TypeId => "adapter.file";
+        public IChatAdapter Create(AdapterSpec spec) => build(spec);
+    }
+
+    private static (ControlPlane Plane, AdapterManager Manager) SetUpForCreate(Func<AdapterSpec, IChatAdapter> build)
+    {
+        var types = new AdapterTypeCatalog();
+        Assert.True(types.RegisterPackageTypes("test.adapters", [new("adapter.file", "adapter")]).Ok);
+        var factories = new AdapterFactoryRegistry();
+        Assert.True(factories.Register("test.adapters", new FixedFactory(build)).Ok);
+        var manager = new AdapterManager(types, new NoBindings(), factories);
+        var plane = new ControlPlane(new SilentAudit(), SignalLog.Open(null));
+        Assert.True(manager.RegisterActions(plane).Ok);
+        return (plane, manager);
+    }
+
+    [Fact]
+    public async Task An_agent_creates_an_instance_but_does_not_get_to_name_how_deep_its_raw_door_is()
+    {
+        // 2026-11-16：门的深度是部署的决定，所以写它的那一半不是建实例的人那一半。在此之前，一个 agent 叫
+        // adapters.create 时自己把 rawAccess 写成 agent（或把某个动词点名成 agent），就能把本来是 operator 的
+        // 动词拉到自己这个等级——"模型能调哪些平台动作"由模型回答。同一个调用者能给自己放水的那道礼仪，不是礼仪。
+        var (plane, manager) = SetUpForCreate(spec => new RawFileAdapter(spec));
+
+        foreach (var named in new object[]
+                 {
+                     new { type = "adapter.file", instance = "test-1", rawAccess = "agent" },
+                     new { type = "adapter.file", instance = "test-1", rawActions = new { get_group_list = "agent" } }
+                 })
+        {
+            var refused = await plane.InvokeAsync(At(AccessLevel.Agent, "model"), AdapterActions.Create,
+                JsonSerializer.SerializeToElement(named), default);
+            // Denied, not Invalid: the verb exists and the caller may call it — what it may not do is answer this question.
+            Assert.Equal(ErrorCode.Denied, refused.Error!.Code);
+            Assert.Contains("rawActions", refused.Error.Message);
+            Assert.Contains("operator", refused.Error.Message);
+        }
+        Assert.Empty(manager.List());
+
+        // Without the two fields the same caller gets an instance, and the raw path stays where silence puts it: full,
+        // so nothing is reachable at agent level. "It runs" and "it may act on the platform" are different questions.
+        var created = await plane.InvokeAsync(At(AccessLevel.Agent, "model"), AdapterActions.Create,
+            JsonSerializer.SerializeToElement(new { type = "adapter.file", instance = "test-1" }), default);
+        Assert.True(created.Ok, created.Error?.Message);
+        var closed = await plane.InvokeAsync(At(AccessLevel.Agent, "model"), AdapterActions.Raw,
+            Args("adapter.file#test-1", "get_group_list"), default);
+        Assert.Equal(ErrorCode.Denied, closed.Error!.Code);
+
+        // A key that is present but says nothing is not a decision: an empty rawActions is "no exceptions", not "here
+        // is my door", and a client that always sends the field should not have to strip it.
+        var empty = await plane.InvokeAsync(At(AccessLevel.Agent, "model"), AdapterActions.Create,
+            JsonSerializer.SerializeToElement(new { type = "adapter.file", instance = "test-3", rawActions = new { } }), default);
+        Assert.True(empty.Ok, empty.Error?.Message);
+
+        // And a person still writes it: the same two fields, at a level the door can be opened from.
+        var byPerson = await plane.InvokeAsync(At(AccessLevel.Operator, "admin"), AdapterActions.Create,
+            JsonSerializer.SerializeToElement(new { type = "adapter.file", instance = "test-2", rawAccess = "agent" }), default);
+        Assert.True(byPerson.Ok, byPerson.Error?.Message);
+        var open = await plane.InvokeAsync(At(AccessLevel.Agent, "model"), AdapterActions.Raw,
+            Args("adapter.file#test-2", "get_group_list"), default);
+        Assert.True(open.Ok, open.Error?.Message);
+    }
+
     /// <summary>An adapter that implements nothing extra — the shape a platform with no raw verbs has.</summary>
     private sealed class PlainAdapter(AdapterSpec spec) : IChatAdapter
     {

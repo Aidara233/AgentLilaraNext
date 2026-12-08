@@ -9,9 +9,11 @@ namespace ALN.Runtime;
 /// The schedules, as a model sees them: one read-only tool.
 ///
 /// Deliberately not a setter. "What will this host do on its own" is a question an assistant should answer from the
-/// record rather than from the conversation, and answering it is the whole point of the tool. Writing a row is an
-/// operator's act (<c>schedules.set</c>), because a row decides when something happens with nobody present — a model
-/// that could schedule itself could spend a budget while nobody is watching.
+/// record rather than from the conversation, and answering it is the whole point of the tool. The writing side is
+/// <c>schedules.set</c> (agent level, 2026-11-12): a row decides <i>when</i> something happens and never <i>what it may
+/// do</i> — the wake-up runs at the Session's own level, so a model that writes itself a clock gains no reach from it
+/// (docs/26 §7.1, ScheduleAuthorityTests). Keeping the two apart here still buys something: a turn that can only read
+/// the clock does not spend a step writing one.
 ///
 /// A module for the same reason the script and action tools are: whether the model may see the schedule is answered by
 /// the graph, not by this file.
@@ -29,7 +31,8 @@ public sealed class ScheduleTools(ScheduleStore store) : ISessionToolSource
     public static readonly ModelToolDefinition ListDefinition = new(ListToolName,
         "Every schedule this host will act on by itself: what runs, when it next runs, how many times it has run, and why "
         + "it stopped if it did. Read it before promising anybody that something will happen later — and read it instead "
-        + "of guessing whether a reminder already exists. It cannot create or change one of these: that is an operator's.",
+        + "of guessing whether a reminder already exists. This tool only reads: writing a row is schedules.set, and a "
+        + "row decides when something happens, not what may happen — the wake-up runs at the Session's own level.",
         """
         {"type":"object","properties":{
           "target":{"type":"string","description":"Only rows that fire at this Session or script id. Optional."}},

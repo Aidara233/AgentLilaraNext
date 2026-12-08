@@ -64,8 +64,9 @@ public static class ScheduleActions
 
             (new(Set, "Write a schedule down, or replace one with the same id. kind: every (\"5m\"), dailyAt (\"08:00\" "
                     + "with optional days), once (an instant) or cron (five fields). timeZone is required for every kind: "
-                    + "8 o'clock without a zone is not a time. A model cannot call this — writing down when the host acts "
-                    + "on its own is an operator's decision.",
+                    + "8 o'clock without a zone is not a time. A row decides when something happens, not what may happen "
+                    + "when it does: the wake-up runs at the Session's own level, so writing one here gives nobody more "
+                    + "reach (docs/26 §7.1). The row records who wrote it.",
                 Capabilities.SchedulesControl, true,
                 ParamsJson: """
                 {"type":"object","properties":{

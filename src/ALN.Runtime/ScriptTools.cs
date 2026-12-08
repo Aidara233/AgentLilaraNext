@@ -49,14 +49,17 @@ public static class ScriptReload
 }
 
 /// <summary>
-/// Script control as tools: what is loaded, and reload it.
+/// Script control as tools: what is loaded, what is mounted where, and the two verbs that change it.
 ///
-/// Two tools, and deliberately not a third. Writing a script is a file operation (<c>fs_write</c> in the draft scope) and
-/// mounting one is a person's decision (<c>modules.edge.mount</c>); what was missing from the model's side was only the
-/// ability to see the result and to ask for the folders to be read again. A tool that mounted would undo the reason the
-/// draft folder exists.
+/// The set grew from "see and reload" to "mount too" when <c>modules.edge.mount</c> became an agent's verb
+/// (2026-11-12, <c>MinLevel: Agent</c>): a draft that only a person could mount made the draft folder a waiting room
+/// with no door. Mounting still travels with the caller's level — <see cref="MountTool"/> passes <c>request.Level</c> to
+/// the graph, which compares it against the script's own — so a Session mounts what it could be, never what somebody
+/// else is. The folder follows the fact: a mounted draft moves to <c>scripts/live</c> and moves back when the last mount
+/// goes away. What the tools deliberately do not do is write: writing a script is a file operation (<c>fs_write</c> in
+/// the draft scope), which is what keeps a half-finished body out of the running set until somebody reloads.
 ///
-/// Neither tool speaks to anyone: they change what runs, not what the conversation hears.
+/// None of them speaks to anyone: they change what runs, not what the conversation hears.
 /// </summary>
 public sealed class ScriptTools(IGraphRuntime graph, IGraphScriptCatalog catalog, ScriptLibrary? library = null,
     ICatalog? modules = null, IControlPlane? plane = null)
