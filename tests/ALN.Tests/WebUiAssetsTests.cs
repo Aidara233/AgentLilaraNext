@@ -81,7 +81,9 @@ public sealed class WebUiAssetsTests
     public void IndexHtmlOnlyReferencesFilesThatExist()
     {
         var html = File.ReadAllText(Path.Combine(WebRoot, "index.html"));
-        foreach (var reference in new[] { "./app.css", "./js/main.js" })
+        // Every stylesheet the page links is in this list: a link to a file that is not there costs a 404
+        // and a page that renders unstyled, which is exactly the failure the UI cannot report on itself.
+        foreach (var reference in new[] { "./app.css", "./trace.css", "./js/main.js" })
         {
             Assert.Contains(reference, html, StringComparison.Ordinal);
             Assert.True(File.Exists(Path.Combine(WebRoot, reference.TrimStart('.', '/'))),

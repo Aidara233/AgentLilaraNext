@@ -28,6 +28,10 @@ const state = {
   actions: [],
   view: null,
   dispose: null,
+  // A view that can append what is new does not need to be torn down and rebuilt every five seconds.
+  // Only the signal page does this today; everything else still re-mounts, because a table has nothing
+  // to lose by it.
+  tick: null,
   timer: null,
   busy: false,
 };
@@ -144,9 +148,14 @@ async function route() {
 
   state.dispose?.();
   state.dispose = null;
+  state.tick = null;
   state.view = view.id;
   buildNav();
 
+  // Wide and full are layout choices, not permissions: a trace wants the width and the height, a list
+  // view wants a readable column. They live on the shell rather than inside the page so the page never
+  // has to reset them when it is unmounted.
+  dom.view.className = `view${view.wide ? ' wide' : ''}${view.full ? ' full' : ''}`;
   clear(dom.view);
   const head = h('div', { class: 'view-head' },
     h('h1', { text: view.title }),
@@ -157,7 +166,14 @@ async function route() {
   const refresh = () => route();
   state.busy = true;
   try {
-    state.dispose = (await view.mount(body, context(refresh))) ?? null;
+    // A view may return its own disposer (the original contract) or { dispose, tick }: a page that can
+    // say "here is what is new" instead of "draw me again".
+    const mounted = (await view.mount(body, context(refresh))) ?? null;
+    if (typeof mounted === 'function') state.dispose = mounted;
+    else if (mounted) {
+      state.dispose = mounted.dispose ?? null;
+      state.tick = mounted.tick ?? null;
+    }
     setConnection('ok', `已连接 ${state.api.base} · ${new Date().toLocaleTimeString()}`);
   } catch (error) {
     if (error instanceof ApiError && error.status === 401) {
@@ -173,8 +189,23 @@ async function route() {
 
 function startLive() {
   stopLive();
-  state.timer = setInterval(() => {
+  state.timer = setInterval(async () => {
     if (document.hidden || state.busy) return;
+    // A view that can tell us what is new keeps its scroll position and its locked detail; the rest
+    // re-mount, which is what they were built for.
+    if (state.tick) {
+      try {
+        await state.tick();
+        setConnection('ok', `已连接 ${state.api.base} · ${new Date().toLocaleTimeString()}`);
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 401) {
+          showLogin('令牌被拒绝或已失效，请重新输入。');
+          return;
+        }
+        setConnection('bad', `刷新失败 · ${reason(error)}`);
+      }
+      return;
+    }
     route();
   }, REFRESH_MS);
 }

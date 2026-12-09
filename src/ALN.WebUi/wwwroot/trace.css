@@ -1,0 +1,275 @@
+/* The signals page: a graph, the same rows as text, and one detail column.
+
+   One stylesheet for one page, and it borrows every colour from app.css by role rather than inventing
+   a palette — a console that has two greens is a console where the second one means something nobody
+   wrote down. Two numbers here are not decorative: --trace-row (22px) and --trace-slot (14px) must
+   equal ROW_HEIGHT and SLOT_WIDTH in js/signals/trace.js, or the SVG and the text rows stop lining up. */
+
+:root {
+  --trace-row: 22px;
+  --trace-slot: 14px;
+  --trace-head: 24px;
+}
+
+/* ---- page frame ---- */
+
+.trace-page {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  height: 100%;
+  min-height: 0;
+}
+
+.trace-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.trace-toolbar .field-label {
+  color: var(--ink-faint);
+  font-size: 11.5px;
+  margin-right: 2px;
+}
+
+.trace-toolbar select,
+.trace-toolbar input[type="search"] {
+  min-width: 96px;
+  padding: 5px 8px;
+  font-size: 12.5px;
+}
+
+.trace-toolbar .spacer { flex: 1; }
+
+/* A group chip is a checkbox that looks like a filter: the fifteen groups on the wire do not fit in
+   one dropdown, and a dropdown would also have to explain what it left out. */
+.trace-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  font-size: 11.5px;
+  color: var(--ink-dim);
+  background: var(--panel-2);
+  cursor: pointer;
+  user-select: none;
+}
+
+.trace-chip input { margin: 0; accent-color: var(--accent); }
+.trace-chip.on { color: var(--ink); border-color: #1f3d5c; }
+.trace-chip .n { color: var(--ink-faint); font-variant-numeric: tabular-nums; }
+
+.trace-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+
+/* ---- the three panes ---- */
+
+.trace-panes {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr) 300px;
+  min-height: 0;
+}
+
+.trace-graph,
+.trace-text {
+  min-width: 0;
+  overflow: hidden;
+  border-right: 1px solid var(--line);
+}
+
+.trace-graph { background: var(--bg); }
+
+/* The scroller of each pane. The lane header is sticky inside it, so one scrollTop is the whole
+   vertical state of a pane and the page can copy it to the other. */
+.trace-body,
+.trace-text-body {
+  position: relative;
+  height: 100%;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.trace-head,
+.trace-text-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  height: var(--trace-head);
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+  font-size: 11.5px;
+  color: var(--ink-faint);
+}
+
+.trace-head { width: 100%; }
+
+.trace-lane {
+  position: absolute;
+  top: 0;
+  height: var(--trace-head);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px;
+  overflow: hidden;
+  border-left: 1px dashed var(--line);
+}
+
+.trace-lane-name {
+  color: var(--ink-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.trace-lane-count {
+  color: var(--ink-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.trace-svg { display: block; }
+
+/* ---- what the graph draws ---- */
+
+.trace-column-body { fill: rgba(255, 255, 255, .022); }
+.trace-column-separator { stroke: var(--line); stroke-dasharray: 3 3; stroke-width: 1; }
+
+/* A bar is how long a record took, drawn from the row where that time started down to the row where the
+   record was written. Colour follows the level, weight does not: thickness is not a second scale for
+   the same number. */
+.trace-bar { stroke: var(--ink-faint); stroke-width: 1.4; opacity: .5; }
+.trace-bar.lvl-info { stroke: var(--accent); }
+.trace-bar.lvl-warn { stroke: var(--warn); }
+.trace-bar.lvl-error { stroke: var(--bad); }
+.trace-bar-continues { stroke: var(--ink-faint); stroke-width: 1.4; }
+
+.trace-arrow { stroke: var(--ink-faint); stroke-width: 1.2; opacity: .6; }
+.trace-arrow.lvl-info { stroke: var(--accent); }
+.trace-arrow.lvl-warn { stroke: var(--warn); opacity: .85; }
+.trace-arrow.lvl-error { stroke: var(--bad); opacity: .9; }
+.trace-arrow-head { fill: var(--ink-faint); opacity: .7; }
+.trace-arrow-head.lvl-info { fill: var(--accent); }
+.trace-arrow-head.lvl-warn { fill: var(--warn); }
+.trace-arrow-head.lvl-error { fill: var(--bad); }
+
+/* Shapes, not only colours: a diamond is a refusal whether or not somebody can tell red from green. */
+.trace-node { fill: var(--ink-faint); }
+.trace-node.lvl-info { fill: var(--accent); }
+.trace-node.lvl-warn { fill: var(--warn); }
+.trace-node.lvl-error { fill: var(--bad); }
+.trace-node.lvl-debug { fill: var(--ink-faint); opacity: .7; }
+.trace-node-hollow { fill: none; stroke: var(--warn); stroke-width: 1.5; }
+.trace-node-quiet { fill: none; stroke: var(--ink-faint); stroke-width: 1.2; }
+
+.trace-tree-edge {
+  stroke: var(--ink-dim);
+  stroke-width: 1.2;
+  stroke-dasharray: 3 3;
+  opacity: .85;
+}
+
+/* Hover lights the ancestors and descendants of one row and dims everything else: in a dense page the
+   only way to follow a fork is to make the rest step back. */
+.trace-content-dim [data-row]:not(.lit) { opacity: .22; }
+.trace-content-dim .trace-tree-edge { opacity: 1; }
+
+/* ---- the text pane ---- */
+
+.trace-text-head,
+.trace-text-row {
+  display: grid;
+  grid-template-columns: 62px 88px minmax(110px, 1fr) 88px 64px 62px;
+  gap: 6px;
+  align-items: center;
+  padding: 0 8px;
+}
+
+.trace-text-head { line-height: var(--trace-head); }
+.trace-text-spacer { width: 1px; }
+.trace-text-layer { position: static; }
+
+.trace-text-row {
+  position: absolute;
+  left: 0;
+  right: 0;
+  font-size: 12px;
+  border-bottom: 1px solid rgba(42, 50, 60, .55);
+  cursor: pointer;
+}
+
+.trace-text-row:hover { background: #1a2027; }
+.trace-text-row.orphan { box-shadow: inset 2px 0 0 var(--warn); }
+
+.trace-time { color: var(--ink-faint); font-family: var(--mono); font-size: 11.5px; }
+.trace-lane-cell { color: var(--ink-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.trace-name { font-family: var(--mono); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.trace-mech { color: var(--ink-faint); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.trace-outcome { font-size: 11.5px; }
+.trace-outcome.bad { color: var(--bad); }
+.trace-dur { color: var(--ink-dim); font-variant-numeric: tabular-nums; text-align: right; font-size: 11.5px; }
+
+.trace-text-row.lvl-warn .trace-outcome { color: var(--warn); }
+.trace-text-row.lvl-error .trace-outcome { color: var(--bad); }
+
+.trace-content-dim .trace-text-row:not(.lit) { opacity: .35; }
+
+/* ---- detail ---- */
+
+.trace-detail {
+  overflow: auto;
+  padding: 10px 12px 24px;
+  font-size: 12.5px;
+}
+
+.trace-detail .placeholder { color: var(--ink-faint); font-size: 12.5px; }
+.trace-detail h3 {
+  margin: 0 0 6px;
+  font-size: 13px;
+  font-family: var(--mono);
+  word-break: break-all;
+}
+
+.trace-detail .kv { gap: 4px 10px; }
+.trace-detail .kv dt { font-size: 11.5px; }
+.trace-detail .kv dd { font-size: 11.5px; word-break: break-all; }
+
+.trace-detail pre {
+  margin: 6px 0 0;
+  padding: 8px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  max-height: 260px;
+  overflow: auto;
+  font-size: 11.5px;
+  color: var(--ink-dim);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.trace-links { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+.trace-links button { padding: 3px 8px; font-size: 11.5px; }
+
+.trace-foot {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 6px 12px;
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--ink-faint);
+  font-size: 11.5px;
+}
+
+/* Three columns do not fit a laptop window; below this the detail column moves under the text one,
+   which keeps the graph and its rows side by side — the pairing that matters. */
+@media (max-width: 1080px) {
+  .trace-panes { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) 220px; }
+  .trace-detail { grid-column: 1 / -1; border-top: 1px solid var(--line); }
+}

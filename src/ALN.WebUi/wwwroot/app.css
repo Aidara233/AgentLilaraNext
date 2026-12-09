@@ -18,6 +18,12 @@
 
 * { box-sizing: border-box; }
 
+/* The hidden attribute is a request to not render, but a later rule that sets display (as #app and
+   .login both do) wins over the browser's own [hidden] rule — which is why .modal needed its own
+   [hidden] rule before this one existed. One statement here, so the login gate keeps working whatever
+   a page decides its display should be. */
+[hidden] { display: none !important; }
+
 html, body {
   margin: 0;
   height: 100%;
@@ -85,7 +91,11 @@ textarea { font-family: var(--mono); font-size: 12.5px; resize: vertical; min-he
 
 /* ---- shell ---- */
 
-#app { min-height: 100%; display: grid; grid-template-rows: auto 1fr auto; }
+/* The shell owns the height: the view row is the only part that scrolls, so a page can ask for the
+   whole window (the signal graph does) without the footer sliding off the bottom. minmax(0, 1fr) rather
+   than 1fr, because a grid row's automatic minimum is its content — which is exactly the overflow this
+   is here to avoid. */
+#app { height: 100%; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
 
 .bar {
   display: flex;
@@ -127,7 +137,25 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 
 /* ---- view ---- */
 
-.view { padding: 20px 16px 40px; max-width: 1180px; width: 100%; margin: 0 auto; }
+.view {
+  padding: 20px 16px 40px;
+  max-width: 1180px;
+  width: 100%;
+  margin: 0 auto;
+  overflow: auto;
+  min-height: 0;
+}
+
+/* Two layout flags a page can ask the shell for, because a page should not have to know why it needs
+   them. wide drops the readable column; full hands over the whole window and lets the page do its own
+   scrolling (a three-pane trace with a footer that scrolls away is not a trace you can read). */
+.view.wide { max-width: none; }
+.view.full { padding: 0; max-width: none; overflow: hidden; }
+
+/* A full page carries its own title in its toolbar; the shell's heading would only steal a row of the
+   height it asked for. */
+.view.full .view-head { display: none; }
+.view.full .view-body { margin: 0; height: 100%; }
 .view-head h1 { font-size: 18px; margin: 0; font-weight: 600; }
 .view-head .hint { margin-top: 4px; }
 .view-body { margin-top: 16px; display: grid; gap: 16px; }

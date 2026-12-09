@@ -33,8 +33,14 @@ public static class CoreActions
     public const string PackagesList = "packages.list";
     public const string ModuleTypes = "system.types";
     /// <summary>Recent signal records, newest last. The WebUI's Signals view reads nothing else (it was dropped
-    /// while the other verbs moved out of the host, and a page that asks for an id nobody registered just breaks).</summary>
+    /// while the other verbs moved out of the host, and a page that asks for an id nobody registered just breaks).
+    /// Filters by <c>group</c>, <c>step</c> and <c>minLevel</c>; pages by <c>after</c>/<c>before</c> sequence cursors,
+    /// so a client can append what is new and load older records without replaying what it already has (docs/15).</summary>
     public const string SignalsRecent = "signals.recent";
+    /// <summary>The activations this window can still describe: one row per step, with what it did and how it ended.
+    /// A graph page needs this before it can ask "show me one run" — the alternative is filtering by a step id a
+    /// human had to get from somewhere else.</summary>
+    public const string SignalsSteps = "signals.steps";
     public const string ScriptsList = "scripts.list";
     public const string ScriptsSet = "scripts.set";
     /// <summary>Reads the script folders again and replaces what the graph is running (docs/25 §7).</summary>
@@ -79,6 +85,8 @@ public static class CoreActions
                 }),
 
             (new(SignalsRecent, "Recent signal records, newest last.", Capabilities.SignalsRead, false), RecentSignals),
+
+            (new(SignalsSteps, "The activations in the signal window, newest first, with what each one did.", Capabilities.SignalsRead, false), RecentSteps),
 
             (new(ParamsList, "List every tunable the running components expose, with its current value.", Capabilities.ParamsRead, false),
                 (_, _) => ValueTask.FromResult(Result<JsonElement>.Success(ToJson(new
@@ -264,31 +272,145 @@ public static class CoreActions
             detail = edge.Detail
         };
         static Result<JsonElement> Unavailable(string message) => Result<JsonElement>.Failure(new(ErrorCode.Unavailable, message));
+        // Cursors are sequences rather than timestamps: two records can share a millisecond, and a page boundary
+        // drawn between them would drop one of them on the next request. Two thousand is the page ceiling because
+        // that is the most a page can hold without the browser spending more time laying out than reading.
         ValueTask<Result<JsonElement>> RecentSignals(JsonElement arguments, CancellationToken ct)
         {
             var limit = 200;
             if (arguments.ValueKind == JsonValueKind.Object &&
                 arguments.TryGetProperty("limit", out var limitElement) && limitElement.TryGetInt32(out var requested))
-                limit = Math.Clamp(requested, 1, 1_000);
-            var group = arguments.ValueKind == JsonValueKind.Object &&
-                        arguments.TryGetProperty("group", out var groupElement) && groupElement.ValueKind == JsonValueKind.String
-                ? groupElement.GetString()
-                : null;
-            var records = signals.Snapshot()
+                limit = Math.Clamp(requested, 1, 2_000);
+
+            string? group = null;
+            if (TryReadText(arguments, "group", out var groupText) && groupText.Trim().Length > 0)
+                group = groupText.Trim();
+
+            Guid? step = null;
+            if (TryReadText(arguments, "step", out var stepText) && stepText.Trim().Length > 0)
+            {
+                if (!Guid.TryParse(stepText.Trim(), out var parsedStep))
+                    return ValueTask.FromResult(Result<JsonElement>.Failure(
+                        new(ErrorCode.Invalid, $"'step' must be a step id (a guid), got '{stepText}'.")));
+                step = parsedStep;
+            }
+
+            SignalLevel? minLevel = null;
+            if (arguments.ValueKind == JsonValueKind.Object && arguments.TryGetProperty("minLevel", out var levelElement))
+            {
+                var number = -1;
+                if (levelElement.ValueKind == JsonValueKind.Number) levelElement.TryGetInt32(out number);
+                else if (levelElement.ValueKind == JsonValueKind.String &&
+                         Enum.TryParse<SignalLevel>(levelElement.GetString(), ignoreCase: true, out var word))
+                    number = (int)word;
+                if (number < 0 || !Enum.IsDefined(typeof(SignalLevel), number))
+                    return ValueTask.FromResult(Result<JsonElement>.Failure(
+                        new(ErrorCode.Invalid, "'minLevel' must be Debug, Info, Warn, Error or 0..3.")));
+                minLevel = (SignalLevel)number;
+            }
+
+            if (!TryReadSequence(arguments, "after", out var after))
+                return ValueTask.FromResult(Result<JsonElement>.Failure(
+                    new(ErrorCode.Invalid, "'after' must be a sequence number.")));
+            if (!TryReadSequence(arguments, "before", out var before))
+                return ValueTask.FromResult(Result<JsonElement>.Failure(
+                    new(ErrorCode.Invalid, "'before' must be a sequence number.")));
+
+            // The window as it was read once: a log that rotates between the filter and the count would report a
+            // number that belongs to a different moment than the records beside it.
+            var window = signals.Snapshot();
+            var filtered = window
                 .Where(r => group is null || string.Equals(r.Group, group, StringComparison.Ordinal))
-                .TakeLast(limit)
-                .Select(r => new
+                .Where(r => step is not { } wantedStep || r.StepId == wantedStep)
+                .Where(r => minLevel is not { } floorLevel || r.Level >= floorLevel)
+                .ToArray();
+            var candidates = filtered;
+            if (after is { } afterSequence) candidates = candidates.Where(r => r.Sequence > afterSequence).ToArray();
+            if (before is { } beforeSequence) candidates = candidates.Where(r => r.Sequence < beforeSequence).ToArray();
+
+            // Two readings, not one: "append what is new" wants the oldest of what it has not seen yet, while "the page
+            // as it stands" wants the newest of what there is. One rule for both would either skip records or replay them.
+            var page = after is not null && before is null
+                ? candidates.Take(limit).ToArray()
+                : candidates.TakeLast(limit).ToArray();
+            var oldest = page.Length > 0 ? page[0].Sequence : 0;
+            var newest = page.Length > 0 ? page[^1].Sequence : 0;
+            var records = page.Select(r => new
+            {
+                sequence = r.Sequence,
+                at = r.At,
+                level = r.Level.ToString(),
+                group = r.Group,
+                name = r.Name,
+                step = r.StepId,
+                // Six fields that were always on the record and used to be dropped here. The dispatch tree (parent),
+                // the participant arrow (from → to) and the verb (mechanism) are what a graph is drawn from; without
+                // them the page can only be a table (docs/15).
+                from = r.From,
+                to = r.To,
+                mechanism = r.Mechanism,
+                parent = r.ParentId,
+                id = r.Id,
+                outcome = r.Outcome,
+                durationMs = Math.Round(r.DurationMs, 1),
+                detail = r.Detail
+            });
+            return ValueTask.FromResult(Result<JsonElement>.Success(ToJson(new
+            {
+                records,
+                size = page.Length,
+                matched = filtered.Length,
+                window = window.Count,
+                // How much is still out there on either side of the page, measured against the whole filtered set
+                // rather than the cursor window: "3 more above and 7 below" is what a reader needs in order to know
+                // whether paging will find anything, and it is the same answer whichever way the page was cut.
+                earlier = page.Length > 0 ? filtered.Count(r => r.Sequence < oldest) : 0,
+                later = page.Length > 0 ? filtered.Count(r => r.Sequence > newest) : 0
+            })));
+        }
+
+        ValueTask<Result<JsonElement>> RecentSteps(JsonElement arguments, CancellationToken ct)
+        {
+            var limit = 50;
+            if (arguments.ValueKind == JsonValueKind.Object &&
+                arguments.TryGetProperty("limit", out var limitElement) && limitElement.TryGetInt32(out var requested))
+                limit = Math.Clamp(requested, 1, 500);
+
+            // One row per activation, built from records that are already in memory. Sorted by the last thing that
+            // happened rather than the first, because the question this answers is "what just ran", and an activation
+            // that started an hour ago and is still recording belongs at the top, not at the bottom.
+            var window = signals.Snapshot();
+            var steps = window
+                .Where(r => r.StepId != Guid.Empty)
+                .GroupBy(r => r.StepId)
+                .Select(byStep =>
                 {
-                    at = r.At,
-                    level = r.Level.ToString(),
-                    group = r.Group,
-                    name = r.Name,
-                    step = r.StepId,
-                    outcome = r.Outcome,
-                    durationMs = Math.Round(r.DurationMs, 1),
-                    detail = r.Detail
-                });
-            return ValueTask.FromResult(Result<JsonElement>.Success(ToJson(new { records })));
+                    var records = byStep.OrderBy(r => r.Sequence).ToArray();
+                    var first = records[0];
+                    var last = records[^1];
+                    var worst = records.Max(r => r.Level);
+                    var failed = records.Count(r => r.Outcome is "failed" or "crashed" or "denied" or "timeout");
+                    return new
+                    {
+                        id = byStep.Key,
+                        at = first.At,
+                        lastAt = last.At,
+                        name = first.Name,
+                        group = first.Group,
+                        from = first.From,
+                        mechanism = first.Mechanism,
+                        records = records.Length,
+                        failures = failed,
+                        worst = worst.ToString(),
+                        // Wall clock, not the sum of durations: a turn that waited on a queue spent that time too, and
+                        // adding up nested durations would count the same millisecond several times.
+                        durationMs = Math.Round((last.At - first.At).TotalMilliseconds, 1)
+                    };
+                })
+                .OrderByDescending(step => step.lastAt)
+                .Take(limit)
+                .ToArray();
+            return ValueTask.FromResult(Result<JsonElement>.Success(ToJson(new { steps, window = window.Count })));
         }
     }
 
@@ -312,6 +434,29 @@ public static class CoreActions
             found.ValueKind != JsonValueKind.String) return false;
         value = found.GetString() ?? string.Empty;
         return true;
+    }
+
+    /// <summary>
+    /// A paging cursor. Absent (or null) is a real answer — "no cursor" — so it returns true with a null value;
+    /// false means the caller sent something that is not a sequence number. Numbers as numbers, and numbers that
+    /// arrived as strings: a client that kept its cursor in a URL has them as text.
+    /// </summary>
+    private static bool TryReadSequence(JsonElement arguments, string property, out long? value)
+    {
+        value = null;
+        if (arguments.ValueKind != JsonValueKind.Object || !arguments.TryGetProperty(property, out var found) ||
+            found.ValueKind == JsonValueKind.Null) return true;
+        if (found.ValueKind == JsonValueKind.Number && found.TryGetInt64(out var number))
+        {
+            value = number;
+            return true;
+        }
+        if (found.ValueKind == JsonValueKind.String && long.TryParse(found.GetString(), out var text))
+        {
+            value = text;
+            return true;
+        }
+        return false;
     }
 
     private static Result<Address> ReadAddress(JsonElement arguments, string property)

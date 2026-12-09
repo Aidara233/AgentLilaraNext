@@ -266,6 +266,186 @@ public sealed class ControlPlaneTests : IDisposable
         Assert.Contains("L1 operator", refused.Error.Message);
     }
 
+    // ---- the signal window as a graph reads it ------------------------------------------------
+    //
+    // The page that draws this used to be a table because the action dropped six fields that were always on the
+    // record: the parent (the tree), from/to (the arrow), and mechanism (the verb). These tests pin that the fields
+    // travel, that paging is by sequence rather than by timestamp, and that a page says how much is on either side.
+
+    private static readonly Guid FirstStep = Guid.Parse("11111111-1111-1111-1111-111111111111");
+    private static readonly Guid SecondStep = Guid.Parse("22222222-2222-2222-2222-222222222222");
+
+    /// <summary>A plane with the core's own action table. The fakes are never asked anything here.</summary>
+    private ControlPlane SignalsPlane()
+    {
+        var plane = new ControlPlane(new CollectingAudit(_audit), _signals);
+        Assert.True(CoreActions.RegisterAll(plane, new FakeAdapters(), new FakeChannels(), new FakeModels(null), _signals,
+            new FakeGraph(), new FakeParameters()).Ok);
+        return plane;
+    }
+
+    /// <summary>One dispatch record, written straight into the log: the action is what is under test, not the writers.</summary>
+    private Guid WriteDispatch(string name, Guid step, SignalLevel level = SignalLevel.Info, string outcome = "ok",
+        double durationMs = 0, Guid? parent = null, DateTimeOffset? at = null)
+    {
+        var id = Guid.NewGuid();
+        _signals.Write(new SignalRecord
+        {
+            Id = id,
+            ParentId = parent,
+            Group = "dispatch",
+            Name = name,
+            StepId = step,
+            From = "session#s-1",
+            To = "script@adapter.file#f-1",
+            Mechanism = "emit",
+            Outcome = outcome,
+            DurationMs = durationMs,
+            Level = level,
+            At = at ?? DateTimeOffset.UtcNow
+        });
+        return id;
+    }
+
+    private async Task<JsonElement> Ask(ControlPlane plane, object arguments)
+    {
+        var asked = await plane.InvokeAsync(User(Capabilities.SignalsRead), CoreActions.SignalsRecent,
+            JsonSerializer.SerializeToElement(arguments), default);
+        Assert.True(asked.Ok, asked.Error?.Message);
+        return asked.Value;
+    }
+
+    private static long[] Sequences(JsonElement page) =>
+        page.GetProperty("records").EnumerateArray().Select(r => r.GetProperty("sequence").GetInt64()).ToArray();
+
+    [Fact]
+    public async Task A_signal_record_carries_the_tree_the_arrow_and_the_verb()
+    {
+        var plane = SignalsPlane();
+        var root = Guid.NewGuid();
+        var first = WriteDispatch("chat.answer", FirstStep, durationMs: 12.34, parent: root);
+        WriteDispatch("chat.other", FirstStep, parent: first);
+
+        var page = await Ask(plane, new { group = "dispatch", limit = 10 });
+
+        var records = page.GetProperty("records").EnumerateArray().ToArray();
+        Assert.Equal(2, records.Length);
+        var head = records[0];
+        // The field list is pinned. A missing field is a graph that cannot be drawn; an extra one is a promise the
+        // action never made.
+        Assert.Equal(
+            ["at", "detail", "durationMs", "from", "group", "id", "level", "mechanism", "name", "outcome", "parent",
+             "sequence", "step", "to"],
+            head.EnumerateObject().Select(property => property.Name).Order().ToArray());
+        Assert.Equal(first, head.GetProperty("id").GetGuid());
+        Assert.Equal(root, head.GetProperty("parent").GetGuid());
+        Assert.Equal(FirstStep, head.GetProperty("step").GetGuid());
+        Assert.Equal("session#s-1", head.GetProperty("from").GetString());
+        Assert.Equal("script@adapter.file#f-1", head.GetProperty("to").GetString());
+        Assert.Equal("emit", head.GetProperty("mechanism").GetString());
+        Assert.Equal(12.3, head.GetProperty("durationMs").GetDouble(), 1);
+        // The fork is visible without guessing: the second record's parent is the first one's id.
+        Assert.Equal(first, records[1].GetProperty("parent").GetGuid());
+    }
+
+    [Fact]
+    public async Task A_page_says_how_much_is_on_either_side_of_it()
+    {
+        var plane = SignalsPlane();
+        for (var index = 0; index < 10; index++) WriteDispatch($"edge-{index}", FirstStep);
+
+        var newest = await Ask(plane, new { group = "dispatch", limit = 3 });
+        Assert.Equal(new long[] { 8L, 9L, 10L }, Sequences(newest));
+        Assert.Equal(10, newest.GetProperty("matched").GetInt32());
+        Assert.Equal(7, newest.GetProperty("earlier").GetInt32());
+        Assert.Equal(0, newest.GetProperty("later").GetInt32());
+
+        // Reading backwards: "before" keeps the newest of what precedes it, so one page of three follows the previous
+        // page with no overlap and no gap.
+        var older = await Ask(plane, new { group = "dispatch", limit = 3, before = 8 });
+        Assert.Equal(new long[] { 5L, 6L, 7L }, Sequences(older));
+        Assert.Equal(4, older.GetProperty("earlier").GetInt32());
+        Assert.Equal(3, older.GetProperty("later").GetInt32());
+
+        // Appending: "after" takes the oldest of what is new, which is the other direction on purpose.
+        var appended = await Ask(plane, new { group = "dispatch", limit = 3, after = 9 });
+        Assert.Equal(new long[] { 10L }, Sequences(appended));
+        Assert.Equal(9, appended.GetProperty("earlier").GetInt32());
+        Assert.Equal(0, appended.GetProperty("later").GetInt32());
+        // A cursor that arrived as text — what a client keeps in a URL — reads the same.
+        var asText = await Ask(plane, new { group = "dispatch", limit = 3, after = "9" });
+        Assert.Equal(new long[] { 10L }, Sequences(asText));
+    }
+
+    [Fact]
+    public async Task Filters_narrow_the_window_before_the_page_is_cut()
+    {
+        var plane = SignalsPlane();
+        WriteDispatch("quiet", FirstStep);
+        WriteDispatch("odd", SecondStep, SignalLevel.Warn);
+        WriteDispatch("broken", FirstStep, SignalLevel.Error, outcome: "failed");
+        WriteDispatch("other", SecondStep, outcome: "denied");
+
+        static string[] Names(JsonElement page) =>
+            page.GetProperty("records").EnumerateArray().Select(r => r.GetProperty("name").GetString()!).ToArray();
+
+        var warned = await Ask(plane, new { group = "dispatch", minLevel = "warn" });
+        Assert.Equal(new[] { "odd", "broken" }, Names(warned));
+        // The number is allowed too, because that is what the enum is on the wire.
+        Assert.Equal(2, (await Ask(plane, new { minLevel = 2 })).GetProperty("size").GetInt32());
+        var forFirst = await Ask(plane, new { group = "dispatch", step = FirstStep.ToString() });
+        Assert.Equal(new[] { "quiet", "broken" }, Names(forFirst));
+        Assert.Equal(2, (await Ask(plane, new { group = "dispatch", step = SecondStep.ToString() })).GetProperty("size").GetInt32());
+    }
+
+    [Fact]
+    public async Task Paging_arguments_that_are_not_numbers_are_refused_rather_than_guessed()
+    {
+        var plane = SignalsPlane();
+        foreach (var bad in (object[])
+                 [
+                     new { after = "soon" }, new { before = "later" }, new { step = "not-a-step" },
+                     new { minLevel = "loud" }, new { minLevel = 7 }
+                 ])
+        {
+            var refused = await plane.InvokeAsync(User(Capabilities.SignalsRead), CoreActions.SignalsRecent,
+                JsonSerializer.SerializeToElement(bad), default);
+            Assert.Equal(ErrorCode.Invalid, refused.Error?.Code);
+        }
+    }
+
+    [Fact]
+    public async Task The_activation_list_counts_what_each_run_did_and_puts_the_latest_first()
+    {
+        var plane = SignalsPlane();
+        var start = DateTimeOffset.UtcNow;
+        WriteDispatch("a1", FirstStep, at: start, durationMs: 1);
+        WriteDispatch("a2", FirstStep, SignalLevel.Warn, at: start.AddMilliseconds(10), durationMs: 2);
+        WriteDispatch("b1", SecondStep, SignalLevel.Error, outcome: "failed", at: start.AddMinutes(5), durationMs: 3);
+
+        var listed = await plane.InvokeAsync(User(Capabilities.SignalsRead), CoreActions.SignalsSteps,
+            JsonSerializer.SerializeToElement(new { }), default);
+        Assert.True(listed.Ok, listed.Error?.Message);
+
+        var steps = listed.Value.GetProperty("steps").EnumerateArray().ToArray();
+        Assert.Equal(2, steps.Length);
+        // The run that finished last is the one somebody is asking about, so it is at the top even though it started
+        // fifth minutes later than the other one.
+        Assert.Equal(SecondStep, steps[0].GetProperty("id").GetGuid());
+        Assert.Equal(1, steps[0].GetProperty("records").GetInt32());
+        Assert.Equal(1, steps[0].GetProperty("failures").GetInt32());
+        Assert.Equal("Error", steps[0].GetProperty("worst").GetString());
+        Assert.Equal("b1", steps[0].GetProperty("name").GetString());
+
+        Assert.Equal(FirstStep, steps[1].GetProperty("id").GetGuid());
+        Assert.Equal(2, steps[1].GetProperty("records").GetInt32());
+        // A warning is not a failure: what failed is counted as such, what was odd is counted in "worst" alone.
+        Assert.Equal(0, steps[1].GetProperty("failures").GetInt32());
+        Assert.Equal("Warn", steps[1].GetProperty("worst").GetString());
+        // Wall clock between the first and the last record of the run, rounded like every other duration.
+        Assert.Equal(10.0, steps[1].GetProperty("durationMs").GetDouble(), 1);
+    }
+
     /// <summary>包维护面，什么也不做：这条测试问的是动作表，不是加载器。</summary>
     private sealed class FakePackages : IModulePackageMaintenance
     {
