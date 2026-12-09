@@ -678,7 +678,9 @@ public sealed class GraphIntegrationTests : IDisposable
         Assert.Equal(1, (await PulseAdapterAsync()).Value);
         await DispatchOneAsync();
         Assert.Empty(Directory.GetFiles(Path.Combine(_mailbox.Root, "outbox"), "*.json", SearchOption.AllDirectories));
-        Assert.Equal(1, _signals.Snapshot().Count(r => r.Group == "dispatch"));
+        // The edge is followed once. Counting "dispatch" alone would now count two records per edge — the open one
+        // and the close that settles it (docs/15) — so the assertion names the shape it means.
+        Assert.Equal(1, _signals.Snapshot().Count(r => r.Group == "dispatch" && r.Type == SignalTypes.Open));
     }
 
     [Fact]

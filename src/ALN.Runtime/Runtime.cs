@@ -586,25 +586,21 @@ public sealed class EventPump(EventQueue queue, Func<RoutedEvent, CancellationTo
 
     private async ValueTask HandleAsync(RoutedEvent routedEvent, CancellationToken cancellationToken)
     {
-        var now = DateTimeOffset.UtcNow;
         var intakeId = Guid.NewGuid();
-        signalLog.Write(new()
-        {
-            Id = intakeId,
-            // If a handler emitted this event, the intake is a branch of that handler, not a new root.
-            ParentId = routedEvent.CauseSignalId ?? SignalScope.CurrentId,
-            Group = "queue",
-            Name = routedEvent.Name,
-            StepId = routedEvent.EventId,
-            From = routedEvent.Source.ToString(),
-            To = routedEvent.Target?.ToString() ?? "",
-            Mechanism = "dequeue",
-            Outcome = "ok",
-            DurationMs = routedEvent.EnqueuedAt is { } enqueued ? (now - enqueued).TotalMilliseconds : 0,
-            Level = SignalLevel.Info
-        });
+        var queued = routedEvent.EnqueuedAt is { } enqueued ? (DateTimeOffset.UtcNow - enqueued).TotalMilliseconds : 0;
+        // The intake is a span: it opens the moment the event leaves the queue and settles when it has been handled
+        // and acknowledged. An intake with no close means this item never finished — the queue item itself is the
+        // thing that is stuck, and seeing that is the point of the log (docs/15). How long it waited in the queue is
+        // written beside the opening record, not as its duration: the duration now means what happened after it left.
+        using var intake = SignalSpan.Open(signalLog, intakeId, routedEvent.EventId, new SignalOpening(
+            Group: "queue", Name: routedEvent.Name, From: routedEvent.Source.ToString(),
+            To: (routedEvent.Target?.ToString() ?? string.Empty), Mechanism: "dequeue",
+            Detail: new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["queuedMs"] = Math.Round(queued, 1).ToString(System.Globalization.CultureInfo.InvariantCulture)
+            }));
         Result dispatched;
-        using (SignalScope.Enter(intakeId, routedEvent.EventId))
+        try
         {
             // The one look before dispatch. A handled event still settles (below): the mailbox file must still be
             // acknowledged, or a restart would replay a message that has already been answered.
@@ -620,6 +616,14 @@ public sealed class EventPump(EventQueue queue, Func<RoutedEvent, CancellationTo
                 { Value: EnvelopeDisposition.Handled } => Result.Success(),
                 _ => await dispatch(routedEvent, cancellationToken).ConfigureAwait(false)
             };
+        }
+        catch (Exception exception)
+        {
+            // A dispatch that threw did not leave an unanswered item behind: it ended, badly. Settling it as failed
+            // keeps "unclosed" for the case that actually deserves it — a call that never comes back at all.
+            intake.Settle("crashed", new Dictionary<string, string>(StringComparer.Ordinal)
+            { ["message"] = exception.Message }, SignalLevel.Error);
+            throw;
         }
         if (!dispatched.Ok)
             signalLog.Write(new()
@@ -639,9 +643,17 @@ public sealed class EventPump(EventQueue queue, Func<RoutedEvent, CancellationTo
                 }
             });
         // Settling happens for a finished round whatever its outcome: a poisoned event that failed is
-        // worse to retry forever than to acknowledge once and leave the failure in the log.
-        if (settler is null) return;
+        // worse to retry forever than to acknowledge once and leave the failure in the log. The intake ends with
+        // the acknowledgement rather than with the handler: an unacknowledged item is still work in progress, and
+        // that is exactly what an unclosed span should mean.
+        var handled = dispatched.Ok;
+        if (settler is null)
+        {
+            intake.Settle(handled ? "ok" : "failed", Failure(dispatched.Error), handled ? SignalLevel.Info : SignalLevel.Warn);
+            return;
+        }
         var settled = await settler.SettleAsync(routedEvent, cancellationToken).ConfigureAwait(false);
+        handled &= settled.Ok;
         if (!settled.Ok)
             signalLog.Write(new()
             {
@@ -659,5 +671,21 @@ public sealed class EventPump(EventQueue queue, Func<RoutedEvent, CancellationTo
                     ["message"] = settled.Error?.Message ?? ""
                 }
             });
+        intake.Settle(handled ? "ok" : "failed",
+            Failure(dispatched.Error) ?? Failure(settled.Error),
+            handled ? SignalLevel.Info : SignalLevel.Warn);
     }
+
+    /// <summary>
+    /// The one shape a failed record's detail uses. Two keys, because "it failed" without a code and a reason is
+    /// the kind of record that gets ignored — the same pair the intake's own failure records carry.
+    /// </summary>
+    private static Dictionary<string, string>? Failure(Error? error) =>
+        error is null
+            ? null
+            : new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["code"] = error.Code.ToString(),
+                ["message"] = error.Message
+            };
 }

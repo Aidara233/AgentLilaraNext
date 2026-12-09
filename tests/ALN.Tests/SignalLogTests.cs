@@ -94,8 +94,11 @@ public sealed class SignalLogTests : IDisposable
             envelope.EventId, JsonSerializer.Serialize(envelope, new JsonSerializerOptions(JsonSerializerDefaults.Web))), default);
 
         Assert.False(dispatched.Ok);
-        // Signal log is filtered to Error, so no denial record survives there...
-        Assert.DoesNotContain(signals.Snapshot(), r => r.Outcome == "denied");
+        // A point record at Info would be filtered out by a log set to Error — but a denial is not narration, and
+        // it now also closes the span that was opened for the call. The two ends of a span are never filtered apart:
+        // dropping the close would leave the open one looking stuck forever (SignalLog.Write).
+        Assert.DoesNotContain(signals.Snapshot(), r => r.Outcome == "denied" && r.Type == SignalTypes.Point);
+        Assert.Contains(signals.Snapshot(), r => r.Outcome == "denied" && r.Type == SignalTypes.Close);
         // ...while the audit trail keeps the accountability record.
         var auditEntries = audit.ReadAudit();
         Assert.Contains(auditEntries, entry => entry.Outcome == "denied");

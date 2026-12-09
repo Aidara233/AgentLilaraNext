@@ -54,6 +54,10 @@ public sealed class SignalLog : ISignalLog, IAsyncDisposable
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     { Converters = { new JsonStringEnumConverter() } };
 
+    /// <summary>How many unclosed spans the index will hold. Five hundred stuck spans is already a system in
+    /// trouble; beyond it the honest answer is "the index is full", not a quietly shorter list.</summary>
+    private const int MaxOpenSpans = 512;
+
     private readonly Channel<SignalRecord> _queue;
     private readonly ConcurrentQueue<SignalRecord> _recent = new();
     private readonly string? _directory;
@@ -65,6 +69,11 @@ public sealed class SignalLog : ISignalLog, IAsyncDisposable
     private long _sequence;
     private long _dropped;
     private long _faults;
+    /// <summary>An open record whose close has not been seen. Indexed here rather than looked up in the
+    /// rotating window, because a span that has been stuck for hours has its open record pushed out of the
+    /// window by newer traffic — and that is exactly the record somebody needs to see.</summary>
+    private readonly ConcurrentDictionary<Guid, SignalRecord> _openEvents = new();
+    private int _openIndexFull;
 
     private SignalLog(SignalLogOptions options, string? directory)
     {
@@ -104,7 +113,12 @@ public sealed class SignalLog : ISignalLog, IAsyncDisposable
     {
         try
         {
-            if (record is null || !IsEnabled(record.Level)) return;
+            if (record is null) return;
+            // Points obey the level gate. A span's two ends do not: half a span is not a span, and a close
+            // record dropped by MinLevel would leave an open one looking stuck forever — the log would be
+            // reporting a hang that never happened. The gate exists to keep narration quiet, not to break
+            // the pairing that the log is for.
+            if (record.Type == SignalTypes.Point && !IsEnabled(record.Level)) return;
             var stamped = record with
             {
                 Sequence = Interlocked.Increment(ref _sequence),
@@ -113,6 +127,11 @@ public sealed class SignalLog : ISignalLog, IAsyncDisposable
                 // even if the producer did not know the root event id.
                 StepId = record.StepId == Guid.Empty ? SignalScope.StepId ?? Guid.Empty : record.StepId
             };
+            // Indexed before the queue: a queue that is full drops writes, and losing the open record of a
+            // stuck span would be losing the very question. The index only needs the record, not the file.
+            if (stamped.Type == SignalTypes.Open) TrackOpen(stamped);
+            else if (stamped.Type == SignalTypes.Close && stamped.ParentId is { } settled)
+                _openEvents.TryRemove(settled, out _);
             if (_memoryWindow > 0)
             {
                 _recent.Enqueue(stamped);
@@ -125,6 +144,37 @@ public sealed class SignalLog : ISignalLog, IAsyncDisposable
             // Recording must never change the outcome of the dispatch it observes.
             Interlocked.Increment(ref _faults);
         }
+    }
+
+    /// <summary>
+    /// The open records that have not been settled yet, oldest first. Not a second log: it answers one
+    /// question — which spans have no close — and every other fact about them comes from the records.
+    /// </summary>
+    public IReadOnlyList<SignalRecord> OpenSpans() => _openEvents.Values.OrderBy(record => record.Sequence).ToArray();
+
+    private void TrackOpen(SignalRecord record)
+    {
+        if (_openEvents.Count >= MaxOpenSpans)
+        {
+            // An index that silently stops growing is an index that silently stops reporting stuck spans.
+            // Say it once, as a record, so the page can repeat it.
+            if (Interlocked.Exchange(ref _openIndexFull, 1) == 0)
+                Write(new SignalRecord
+                {
+                    Group = "signal",
+                    Name = "open.index.full",
+                    Outcome = "truncated",
+                    Level = SignalLevel.Warn,
+                    Type = SignalTypes.Point,
+                    Detail = new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["message"] = $"More than {MaxOpenSpans} spans are unclosed; further ones are not indexed, " +
+                                      "so some stuck work will not be reported."
+                    }
+                });
+            return;
+        }
+        _openEvents[record.Id] = record;
     }
 
     public IReadOnlyList<SignalRecord> Snapshot() => _recent.ToArray();

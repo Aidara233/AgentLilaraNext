@@ -332,10 +332,11 @@ public sealed class ControlPlaneTests : IDisposable
         Assert.Equal(2, records.Length);
         var head = records[0];
         // The field list is pinned. A missing field is a graph that cannot be drawn; an extra one is a promise the
-        // action never made.
+        // action never made. "type" is what makes open/close recognizable (docs/15); without it every record is a
+        // point and a stuck span is invisible.
         Assert.Equal(
             ["at", "detail", "durationMs", "from", "group", "id", "level", "mechanism", "name", "outcome", "parent",
-             "sequence", "step", "to"],
+             "sequence", "step", "to", "type"],
             head.EnumerateObject().Select(property => property.Name).Order().ToArray());
         Assert.Equal(first, head.GetProperty("id").GetGuid());
         Assert.Equal(root, head.GetProperty("parent").GetGuid());

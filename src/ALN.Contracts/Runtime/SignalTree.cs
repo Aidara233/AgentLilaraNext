@@ -15,9 +15,16 @@ public sealed record SignalNode(SignalRecord Record, IReadOnlyList<SignalNode> C
 /// </summary>
 public static class SignalTree
 {
-    public static IReadOnlyList<SignalNode> Build(IEnumerable<SignalRecord> records)
+    public static IReadOnlyList<SignalNode> Build(IEnumerable<SignalRecord> records, bool includeCloses = false)
     {
-        var ordered = records.Where(r => r != null).OrderBy(r => r.Sequence).ToArray();
+        // A close record is a settle marker, not an event: its ParentId points at the open record it closes.
+        // Keeping it out of the tree by default means the shape of a dispatch is what it always was (an open,
+        // its children) instead of doubling every node so that "forks" counts endings as branches. Pairing
+        // lives with whoever draws the graph, which reads the close's ParentId.
+        var ordered = records
+            .Where(r => r != null && (includeCloses || r.Type != SignalTypes.Close))
+            .OrderBy(r => r.Sequence)
+            .ToArray();
         var ids = ordered.Select(r => r.Id).ToHashSet();
         var children = new Dictionary<Guid, List<SignalRecord>>();
         var roots = new List<SignalRecord>();

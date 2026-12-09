@@ -41,6 +41,9 @@ public static class CoreActions
     /// A graph page needs this before it can ask "show me one run" — the alternative is filtering by a step id a
     /// human had to get from somewhere else.</summary>
     public const string SignalsSteps = "signals.steps";
+    /// <summary>Open records with no close: what is still running, and what never came back. This is the first
+    /// question the log is asked ("where is it stuck"), so it gets its own verb rather than a flag on the window.</summary>
+    public const string SignalsOpen = "signals.open";
     public const string ScriptsList = "scripts.list";
     public const string ScriptsSet = "scripts.set";
     /// <summary>Reads the script folders again and replaces what the graph is running (docs/25 §7).</summary>
@@ -87,6 +90,8 @@ public static class CoreActions
             (new(SignalsRecent, "Recent signal records, newest last.", Capabilities.SignalsRead, false), RecentSignals),
 
             (new(SignalsSteps, "The activations in the signal window, newest first, with what each one did.", Capabilities.SignalsRead, false), RecentSteps),
+
+            (new(SignalsOpen, "Open records with no close: what is running now, and what never ended.", Capabilities.SignalsRead, false), OpenSignals),
 
             (new(ParamsList, "List every tunable the running components expose, with its current value.", Capabilities.ParamsRead, false),
                 (_, _) => ValueTask.FromResult(Result<JsonElement>.Success(ToJson(new
@@ -343,6 +348,9 @@ public static class CoreActions
                 group = r.Group,
                 name = r.Name,
                 step = r.StepId,
+                // point, open or close (docs/15). A client that ignores it still draws every record as a point, which
+                // is what the page did before spans existed — the field is additive on purpose.
+                type = r.Type,
                 // Six fields that were always on the record and used to be dropped here. The dispatch tree (parent),
                 // the participant arrow (from → to) and the verb (mechanism) are what a graph is drawn from; without
                 // them the page can only be a table (docs/15).
@@ -386,31 +394,142 @@ public static class CoreActions
                 .Select(byStep =>
                 {
                     var records = byStep.OrderBy(r => r.Sequence).ToArray();
-                    var first = records[0];
                     var last = records[^1];
                     var worst = records.Max(r => r.Level);
                     var failed = records.Count(r => r.Outcome is "failed" or "crashed" or "denied" or "timeout");
+                    // The ends of the run are the span's ends, not "first record, last record": before the open record
+                    // there is nothing to measure, and after the close record there is nothing either.
+                    var opened = records.FirstOrDefault(r => r.Type == SignalTypes.Open);
+                    var closed = records.LastOrDefault(r => r.Type == SignalTypes.Close);
+                    var start = (opened ?? records[0]).At;
+                    var end = (closed ?? last).At;
+                    // A run with an open that has no close is the one worth looking at, so the count travels with it.
+                    var unclosed = records.Count(r => r.Type == SignalTypes.Open) -
+                                   records.Count(r => r.Type == SignalTypes.Close);
                     return new
                     {
                         id = byStep.Key,
-                        at = first.At,
-                        lastAt = last.At,
-                        name = first.Name,
-                        group = first.Group,
-                        from = first.From,
-                        mechanism = first.Mechanism,
+                        at = start,
+                        lastAt = end,
+                        name = records[0].Name,
+                        group = records[0].Group,
+                        from = records[0].From,
+                        mechanism = records[0].Mechanism,
                         records = records.Length,
                         failures = failed,
+                        unclosed,
                         worst = worst.ToString(),
                         // Wall clock, not the sum of durations: a turn that waited on a queue spent that time too, and
                         // adding up nested durations would count the same millisecond several times.
-                        durationMs = Math.Round((last.At - first.At).TotalMilliseconds, 1)
+                        durationMs = Math.Round((end - start).TotalMilliseconds, 1)
                     };
                 })
                 .OrderByDescending(step => step.lastAt)
                 .Take(limit)
                 .ToArray();
             return ValueTask.FromResult(Result<JsonElement>.Success(ToJson(new { steps, window = window.Count })));
+        }
+
+        /// <summary>
+        /// The unclosed spans: an open record with no close pointing back at it. Two answers under one verb because
+        /// they are the same shape but not the same fact — <c>live</c> means this process still holds it open, so the
+        /// work may simply be running; <c>never-closed</c> means the window still has the opening record and nobody
+        /// will ever close it (the process that owed the close is gone).
+        ///
+        /// That second answer is why the index exists: the open record of a span stuck for hours has long been pushed
+        /// out of the rotating window, and looking for it there would answer "nothing is stuck" — the one answer this
+        /// log must not give wrongly.
+        /// </summary>
+        ValueTask<Result<JsonElement>> OpenSignals(JsonElement arguments, CancellationToken ct)
+        {
+            var limit = 50;
+            if (arguments.ValueKind == JsonValueKind.Object &&
+                arguments.TryGetProperty("limit", out var limitElement) && limitElement.TryGetInt32(out var requested))
+                limit = Math.Clamp(requested, 1, 200);
+            string? group = null;
+            if (TryReadText(arguments, "group", out var groupText) && groupText.Trim().Length > 0)
+                group = groupText.Trim();
+
+            var window = signals.Snapshot();
+            var now = DateTimeOffset.UtcNow;
+            var closedInWindow = window
+                .Where(r => r.Type == SignalTypes.Close && r.ParentId is not null)
+                .Select(r => r.ParentId!.Value)
+                .ToHashSet();
+            var live = signals.OpenSpans();
+            var liveIds = live.Select(r => r.Id).ToHashSet();
+
+            var reported = live.Select(open => (Open: open, Live: true))
+                .Concat(window
+                    .Where(r => r.Type == SignalTypes.Open && !closedInWindow.Contains(r.Id) && !liveIds.Contains(r.Id))
+                    .Select(open => (Open: open, Live: false)))
+                .Where(pair => group is null || string.Equals(pair.Open.Group, group, StringComparison.Ordinal))
+                // Oldest first: the span that has been stuck longest is the one somebody is looking for.
+                .OrderByDescending(pair => now - pair.Open.At)
+                .ToArray();
+
+            var children = window
+                .Where(r => r.ParentId is not null)
+                .GroupBy(r => r.ParentId!.Value)
+                .ToDictionary(byParent => byParent.Key, byParent => byParent.ToArray());
+
+            // The last record written inside a span is the answer to "where did it stop". Breadth first over what the
+            // window still holds: an old span loses its earliest steps to rotation, so this is "last seen", not "last".
+            SignalRecord? LastInside(Guid id)
+            {
+                SignalRecord? best = null;
+                var queue = new Queue<Guid>();
+                queue.Enqueue(id);
+                var visited = new HashSet<Guid> { id };
+                while (queue.Count > 0)
+                {
+                    if (!children.TryGetValue(queue.Dequeue(), out var kids)) continue;
+                    foreach (var kid in kids)
+                    {
+                        if (visited.Add(kid.Id)) queue.Enqueue(kid.Id);
+                        if (best is null || kid.Sequence > best.Sequence) best = kid;
+                    }
+                }
+                return best;
+            }
+
+            var spans = reported.Take(limit).Select(pair =>
+            {
+                var lastInside = LastInside(pair.Open.Id);
+                return new
+                {
+                    id = pair.Open.Id,
+                    at = pair.Open.At,
+                    ageMs = Math.Round((now - pair.Open.At).TotalMilliseconds, 1),
+                    status = pair.Live ? "live" : "never-closed",
+                    group = pair.Open.Group,
+                    name = pair.Open.Name,
+                    from = pair.Open.From,
+                    to = pair.Open.To,
+                    mechanism = pair.Open.Mechanism,
+                    step = pair.Open.StepId,
+                    // Where it stopped: null when the window has nothing inside the span (a span that stopped before
+                    // it recorded anything).
+                    last = lastInside is null
+                        ? (object?)null
+                        : new
+                        {
+                            at = lastInside.At,
+                            name = lastInside.Name,
+                            group = lastInside.Group,
+                            outcome = lastInside.Outcome,
+                            mechanism = lastInside.Mechanism,
+                            type = lastInside.Type
+                        }
+                };
+            });
+            return ValueTask.FromResult(Result<JsonElement>.Success(ToJson(new
+            {
+                spans,
+                total = reported.Length,
+                live = liveIds.Count,
+                window = window.Count
+            })));
         }
     }
 

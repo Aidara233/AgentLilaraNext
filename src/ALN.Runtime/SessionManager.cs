@@ -559,17 +559,31 @@ public sealed partial class SessionManager : ISessionManager, ISessionWaker, ISe
     {
         var sessionId = Path.GetFileName(record.Directory);
         var spec = record.Spec;
-        var recordId = Guid.NewGuid();
-        var parentId = SignalScope.CurrentId;
-        var started = System.Diagnostics.Stopwatch.GetTimestamp();
         if (spec is null) return Result<SessionTurnResult>.Failure(new(ErrorCode.Invalid, "Session specification is incomplete."));
+        var recordId = Guid.NewGuid();
+        // A turn is a span: open when it starts, settle with what it ended as. A turn that never comes back leaves
+        // its opening record and nothing else, which is the whole reason for the pair (docs/15).
+        using var span = SignalSpan.Open(_signalLog, recordId, activationId, new SignalOpening(
+            Group: "session", Name: sessionId, From: "session", To: $"model:{spec.ModelProfileId}",
+            Mechanism: "session.turn"));
         try
         {
-            Result<SessionTurnResult> result;
-            using (SignalScope.Enter(recordId, activationId))
-                result = await RunTurnCoreAsync(record, activationId, input, tools, cancellationToken, skipIfBusy)
-                    .ConfigureAwait(false);
-            RecordTurn(sessionId, spec, activationId, result, started, recordId, parentId);
+            var result = await RunTurnCoreAsync(record, activationId, input, tools, cancellationToken, skipIfBusy)
+                .ConfigureAwait(false);
+            span.Settle(result.Ok ? "ok" : result.Error?.Code == ErrorCode.Conflict ? "denied" : "failed",
+                result.Ok
+                    ? new Dictionary<string, string> { ["step"] = result.Value!.StepNumber.ToString() }
+                    : new Dictionary<string, string>
+                    {
+                        ["message"] = result.Error?.Message ?? "",
+                        // The code and the detail are what makes a failed turn diagnosable from signals.recent: "the
+                        // request failed" and "the request failed because no profile is called x" are the same
+                        // sentence otherwise, and only one of them tells you what to change.
+                        ["code"] = result.Error?.Code.ToString() ?? "",
+                        ["detail"] = result.Error?.Detail ?? "",
+                        ["retryable"] = (result.Error?.Retryable ?? false).ToString()
+                    },
+                result.Ok ? SignalLevel.Info : SignalLevel.Warn);
             // After the turn, not inside it: the gate is already released here, so a listener that answers this event by
             // talking to the same Session cannot end up waiting for the turn that is announcing its own end. An ending is
             // sent whatever happened — failed turns end too, and a listener counting beginnings must not be left odd.
@@ -581,14 +595,8 @@ public sealed partial class SessionManager : ISessionManager, ISessionWaker, ISe
         }
         catch (OperationCanceledException)
         {
-            _signalLog.Write(new()
-            {
-                Id = recordId, ParentId = parentId,
-                Group = "session", Name = sessionId, StepId = activationId,
-                From = "session", To = $"model:{spec.ModelProfileId}", Mechanism = "session.turn",
-                Outcome = "timeout", Level = SignalLevel.Warn,
-                DurationMs = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds
-            });
+            // Cancelled is ended, not stuck. Saying so keeps "unclosed" meaning something.
+            span.Settle("timeout", null, SignalLevel.Warn);
             // A cancelled turn still ends. Publishing with the cancelled token would drop the ending on the floor.
             await AnnounceTurnAsync(sessionId, input.Channel, TurnReason(input), started: false, 0, "cancelled",
                 CancellationToken.None).ConfigureAwait(false);
@@ -711,10 +719,12 @@ public sealed partial class SessionManager : ISessionManager, ISessionWaker, ISe
         IReadOnlyList<ModelMessage> messages, IReadOnlyList<ModelToolDefinition> visible, Guid activationId,
         int stepNumber, double correction, CancellationToken cancellationToken)
     {
-        var startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
         var recordId = Guid.NewGuid();
-        var parentId = SignalScope.CurrentId;
-        using var scope = SignalScope.Enter(recordId, activationId);
+        // The span is the request itself: open before the provider is called, settled with what came back. A
+        // model call that never returns leaves an open record and nothing else — which is exactly the fact
+        // this log exists to show (docs/15).
+        using var span = SignalSpan.Open(_signalLog, recordId, activationId, new SignalOpening(
+            Group: "model", Name: profileId, From: "session", To: $"model:{profileId}", Mechanism: "model.request"));
         // What this very request was predicted to cost. Kept next to the call that tests it: the provider's own count
         // comes back with the answer, and that pair is the only honest way to know how wrong the fit is. Measured per
         // attempt, because a retry note in front of the model is part of the request the provider was charged for.
@@ -775,15 +785,9 @@ public sealed partial class SessionManager : ISessionManager, ISessionWaker, ISe
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            // Cancellation is not a failure and is never retried: somebody stopped this on purpose.
-            _signalLog.Write(new()
-            {
-                Id = recordId, ParentId = parentId,
-                Group = "model", Name = profileId, StepId = activationId,
-                From = "session", To = $"model:{profileId}", Mechanism = "model.request",
-                Outcome = "cancelled", Level = SignalLevel.Warn,
-                DurationMs = System.Diagnostics.Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds
-            });
+            // Cancellation is not a failure and is never retried: somebody stopped this on purpose. The span
+            // still settles: a cancelled call ended, and reporting it as stuck would be a lie of omission.
+            span.Settle("cancelled", null, SignalLevel.Warn);
             throw;
         }
         catch (Exception ex)
@@ -800,28 +804,16 @@ public sealed partial class SessionManager : ISessionManager, ISessionWaker, ISe
             failure = new(ErrorCode.Invalid, $"Model called a tool this round did not offer: {unoffered.Name}.",
                 $"Offered: {string.Join(", ", visible.Select(definition => definition.Name))}", Retryable: true);
 
-        _signalLog.Write(new()
-        {
-            Id = recordId,
-            ParentId = parentId,
-            Group = "model",
-            Name = profileId,
-            StepId = activationId,
-            From = "session",
-            To = $"model:{profileId}",
-            Mechanism = "model.request",
-            Outcome = failure is null ? "ok" : "failed",
-            DurationMs = System.Diagnostics.Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds,
-            Level = failure is null ? SignalLevel.Info : SignalLevel.Warn,
-            Detail = new Dictionary<string, string>(StringComparer.Ordinal)
+        span.Settle(failure is null ? "ok" : "failed",
+            new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["step"] = stepNumber.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 ["stop"] = stopReason?.ToString() ?? "",
                 ["promptTokens"] = (usage?.InputTokens ?? 0).ToString(System.Globalization.CultureInfo.InvariantCulture),
                 ["completionTokens"] = (usage?.OutputTokens ?? 0).ToString(System.Globalization.CultureInfo.InvariantCulture),
                 ["error"] = failure?.Message ?? ""
-            }
-        });
+            },
+            failure is null ? SignalLevel.Info : SignalLevel.Warn);
         if (failure is not null) return Result<ModelStepAttempt>.Failure(failure);
         return Result<ModelStepAttempt>.Success(new ModelStepAttempt(text.ToString(), calls, usage, stopReason,
             predictedInput));
@@ -866,38 +858,6 @@ public sealed partial class SessionManager : ISessionManager, ISessionWaker, ISe
                 }
             });
         return Result<SessionSpec>.Success(spec with { ModelProfileId = chosen.Id });
-    }
-
-    private void RecordTurn(string sessionId, SessionSpec spec, Guid activationId,
-        Result<SessionTurnResult> result, long started, Guid recordId, Guid? parentId)
-    {
-        var level = result.Ok ? SignalLevel.Info : SignalLevel.Warn;
-        _signalLog.Write(new()
-        {
-            Id = recordId,
-            ParentId = parentId,
-            Group = "session",
-            Name = sessionId,
-            StepId = activationId,
-            From = "session",
-            To = $"model:{spec.ModelProfileId}",
-            Mechanism = "session.turn",
-            Outcome = result.Ok ? "ok" : result.Error?.Code == ErrorCode.Conflict ? "denied" : "failed",
-            DurationMs = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds,
-            Level = level,
-            Detail = result.Ok
-                ? new Dictionary<string, string> { ["step"] = result.Value!.StepNumber.ToString() }
-                : new Dictionary<string, string>
-                {
-                    ["message"] = result.Error?.Message ?? "",
-                    // The code and the detail are what makes a failed turn diagnosable from signals.recent: "the request
-                    // failed" and "the request failed because no profile is called x" are the same sentence otherwise,
-                    // and only one of them tells you what to change.
-                    ["code"] = result.Error?.Code.ToString() ?? "",
-                    ["detail"] = result.Error?.Detail ?? "",
-                    ["retryable"] = (result.Error?.Retryable ?? false).ToString()
-                }
-        });
     }
 
     /// <summary>

@@ -984,25 +984,17 @@ public sealed partial class GraphManager : IGraphRuntime, IModule
         // Fan-out needs one common parent, otherwise N handlers of the same event look like N
         // unrelated lines. Inside a pump the intake record already is that parent; a direct
         // DispatchAsync caller gets an explicit event record instead.
-        var ambient = SignalScope.CurrentId;
-        var eventRecordId = ambient ?? Guid.NewGuid();
-        IDisposable? eventScope = null;
-        if (ambient is null)
-        {
-            _signalLog.Write(new()
-            {
-                Id = eventRecordId,
-                ParentId = null,
-                Group = "event",
-                Name = routedEvent.Name,
-                StepId = routedEvent.EventId,
-                From = routedEvent.Source.ToString(),
-                To = routedEvent.Target?.ToString() ?? "",
-                Mechanism = "event",
-                Outcome = "ok"
-            });
-            eventScope = SignalScope.Enter(eventRecordId, routedEvent.EventId);
-        }
+        // A direct DispatchAsync caller has no ambient record, so this event is the root — and a span, so a fan-out
+        // to N handlers reads as one line with N branches rather than as N unrelated roots, and an event whose
+        // dispatch never finished is visible as an unclosed one (docs/15).
+        var eventSpan = SignalScope.CurrentId is null
+            ? SignalSpan.Open(_signalLog, Guid.NewGuid(), routedEvent.EventId, new SignalOpening(
+                Group: "event", Name: routedEvent.Name, From: routedEvent.Source.ToString(),
+                To: (routedEvent.Target?.ToString() ?? string.Empty), Mechanism: "event"))
+            : null;
+        // Failed unless the fan-out says otherwise: an exception on the way out still ends this span as a failure
+        // rather than as an unclosed one, which is reserved for a dispatch that never returns.
+        var eventOutcome = "failed";
         try
         {
             MountedScript[] handlers;
@@ -1044,10 +1036,18 @@ public sealed partial class GraphManager : IGraphRuntime, IModule
                 // One record per traversed edge — this loop is the only place an edge is followed.
                 var edgeId = EdgeId(mount, routedEvent.Name);
                 var invocationId = Guid.NewGuid();
-                var parentId = SignalScope.CurrentId;
-                var started = System.Diagnostics.Stopwatch.GetTimestamp();
                 Result result;
-                using (SignalScope.Enter(invocationId, routedEvent.EventId))
+                var outcome = "failed";
+                var level = SignalLevel.Warn;
+                Dictionary<string, string>? detail = null;
+                // The span opens before the handler runs and settles when it returns. Its id is the parent
+                // everything inside the handler points at, and an open record with no close is the only way a
+                // dispatch that never came back shows up at all (docs/15: this is the first question the log is
+                // asked). The duration is measured here rather than remembered by the caller.
+                using var span = SignalSpan.Open(_signalLog, invocationId, routedEvent.EventId, new SignalOpening(
+                    Group: "dispatch", Name: edgeId, From: routedEvent.Source.ToString(),
+                    To: mount.Target.ToString(), Mechanism: "emit"));
+                try
                 {
                     var api = new ScriptApi(this, Adapters, Channels, _audit, _signalLog, Models, Sessions, mount, routedEvent,
                         stateScopes[handlerIndex], _state, _plane, deadline.Token,
@@ -1055,23 +1055,9 @@ public sealed partial class GraphManager : IGraphRuntime, IModule
                         // handler's budget must not be able to reach it (docs/08 §5.4).
                         lifetime: cancellationToken, _media);
                     result = await _executor.ExecuteAsync(mount.Package, mount.Target, routedEvent, api, deadline.Token).ConfigureAwait(false);
-                }
-                // The record settles after the handler returns, but its id existed during it, so
-                // everything the handler logged or invoked already points here.
-                _signalLog.Write(new()
-                {
-                    Id = invocationId,
-                    ParentId = parentId,
-                    Group = "dispatch",
-                    Name = edgeId,
-                    StepId = routedEvent.EventId,
-                    From = routedEvent.Source.ToString(),
-                    To = mount.Target.ToString(),
-                    Mechanism = "emit",
-                    Outcome = result.Ok ? "ok" : deadline.IsCancellationRequested ? "timeout" : "failed",
-                    DurationMs = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds,
-                    Level = result.Ok ? SignalLevel.Info : SignalLevel.Warn,
-                    Detail = result.Ok ? null : new Dictionary<string, string>
+                    outcome = result.Ok ? "ok" : deadline.IsCancellationRequested ? "timeout" : "failed";
+                    level = result.Ok ? SignalLevel.Info : SignalLevel.Warn;
+                    detail = result.Ok ? null : new Dictionary<string, string>
                     {
                         ["event"] = routedEvent.Name,
                         ["script"] = mount.Package.Manifest.Id,
@@ -1083,15 +1069,25 @@ public sealed partial class GraphManager : IGraphRuntime, IModule
                         ["detail"] = result.Error?.Detail ?? "",
                         ["timeoutMs"] = mount.Package.Manifest.TimeoutMilliseconds.ToString(
                             System.Globalization.CultureInfo.InvariantCulture)
-                    }
-                });
+                    };
+                }
+                finally
+                {
+                    // A handler that throws still ends its span (outcome stays "failed"); a deadline that fired
+                    // reads as a timeout rather than as a refusal.
+                    if (outcome == "failed" && deadline.IsCancellationRequested) outcome = "timeout";
+                    span.Settle(outcome, detail, level);
+                }
                 if (!result.Ok) firstFailure ??= result.Error;
             }
-            return firstFailure is null ? Result.Success() : Result.Failure(firstFailure);
+            if (firstFailure is not null) return Result.Failure(firstFailure);
+            eventOutcome = "ok";
+            return Result.Success();
         }
         finally
         {
-            eventScope?.Dispose();
+            eventSpan?.Settle(eventOutcome);
+            eventSpan?.Dispose();
             if (dispatchEntered) await EndDispatchAsync(target).ConfigureAwait(false);
         }
     }
@@ -2118,58 +2114,45 @@ public sealed partial class GraphManager : IGraphRuntime, IModule
         private async Task<T> InvokeAsync<T>(string capability, Func<Task<T>> body)
         {
             var recordId = Guid.NewGuid();
-            var parentId = SignalScope.CurrentId;
-            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            // The level rule from before is kept on the span so both ends agree: heartbeat polling is Debug, and
+            // therefore does not flood the default graph.
+            var level = capability == ScriptCapabilities.SelfAdapterPoll ? SignalLevel.Debug : SignalLevel.Info;
+            using var span = SignalSpan.Open(signalLog, recordId, current.EventId, new SignalOpening(
+                Group: "capability", Name: capability, From: $"{mount.Package.Manifest.Id}@{mount.Target}",
+                To: CapabilityTarget(capability), Mechanism: "call", Level: level));
             try
             {
-                T value;
-                using (SignalScope.Enter(recordId, current.EventId))
-                    value = await body().ConfigureAwait(false);
+                var value = await body().ConfigureAwait(false);
                 if (value is Result<string> { Ok: false } failed)
-                    Record(capability, failed.Error?.Code == ErrorCode.Denied ? "denied" : "failed", started,
-                        SignalLevel.Warn, failed.Error?.Message, recordId, parentId);
+                    span.Settle(failed.Error?.Code == ErrorCode.Denied ? "denied" : "failed",
+                        failed.Error?.Message is { } message
+                            ? new Dictionary<string, string>(StringComparer.Ordinal) { ["message"] = message }
+                            : null,
+                        SignalLevel.Warn);
                 else
-                    Record(capability, "ok", started, SignalLevel.Info, null, recordId, parentId);
+                    span.Settle("ok");
                 return value;
             }
             catch (UnauthorizedAccessException)
             {
-                // DenyAsync already recorded the denial together with its reason.
+                // DenyAsync has already recorded why, as a point. Settling the span as denied too keeps an aborted
+                // call from looking stuck (it ended, by refusing) without repeating the reasons.
+                span.Settle("denied", null, SignalLevel.Warn);
                 throw;
             }
             catch (OperationCanceledException)
             {
-                Record(capability, "timeout", started, SignalLevel.Warn, "Cancelled or timed out", recordId, parentId);
+                span.Settle("timeout",
+                    new Dictionary<string, string>(StringComparer.Ordinal) { ["message"] = "Cancelled or timed out" },
+                    SignalLevel.Warn);
                 throw;
             }
             catch (Exception ex)
             {
-                Record(capability, "failed", started, SignalLevel.Warn, ex.Message, recordId, parentId);
+                span.Settle("failed", new Dictionary<string, string>(StringComparer.Ordinal) { ["message"] = ex.Message },
+                    SignalLevel.Warn);
                 throw;
             }
-        }
-
-        private void Record(string capability, string outcome, long started, SignalLevel level, string? detail,
-            Guid recordId, Guid? parentId)
-        {
-            signalLog.Write(new()
-            {
-                Id = recordId,
-                ParentId = parentId,
-                Group = "capability",
-                Name = capability,
-                StepId = current.EventId,
-                From = $"{mount.Package.Manifest.Id}@{mount.Target}",
-                To = CapabilityTarget(capability),
-                Mechanism = "call",
-                Outcome = outcome,
-                DurationMs = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds,
-                // Heartbeat polling fires every second; it is visible at Debug but must not flood the default graph.
-                Level = capability == ScriptCapabilities.SelfAdapterPoll
-                    ? (level == SignalLevel.Info ? SignalLevel.Debug : level)
-                    : level,
-                Detail = detail is null ? null : new Dictionary<string, string> { ["message"] = detail }
-            });
         }
 
         private string CapabilityTarget(string capability) => capability switch
