@@ -683,6 +683,47 @@ public sealed class GraphIntegrationTests : IDisposable
         Assert.Equal(1, _signals.Snapshot().Count(r => r.Group == "dispatch" && r.Type == SignalTypes.Open));
     }
 
+    /// <summary>
+    /// What one dispatch costs in records, measured rather than guessed. Three spans (the event root, the edge and
+    /// the capability the script called), each an open and a close, plus whatever the module itself logs. This is the
+    /// volume claim docs/15 makes — six records where one capability was called, two more per further call — and it
+    /// is also the check that a dispatch which returned leaves nothing unclosed behind it.
+    /// </summary>
+    [Fact]
+    public async Task One_dispatch_opens_and_closes_three_spans_and_leaves_none_open()
+    {
+        Assert.True((await _graph.LoadAsync([AdapterIntake()], default)).Ok);
+        Assert.True((await _adapters.CreateAsync(new(_adapterAddress, _adapter.Descriptor, "adapter.file"), _ => _adapter, default)).Ok);
+        await AddChannelAsync(new("channel", "conversation", "chat-1"), "chat-1");
+        await _adapters.StartAsync(_adapterAddress, default);
+        await WriteInputAsync("chat-1", "hello");
+        Assert.Equal(1, (await PulseAdapterAsync()).Value);
+        await DispatchOneAsync();
+
+        var records = _signals.Snapshot();
+        var opens = records.Where(r => r.Type == SignalTypes.Open).ToArray();
+        var closes = records.Where(r => r.Type == SignalTypes.Close).ToArray();
+        // Event, edge, capability: one span each. The capability's single record used to be the whole story; it is now
+        // its close, and its open is the parent the script's own notes hang from.
+        Assert.Equal(3, opens.Length);
+        Assert.Equal(3, closes.Length);
+        Assert.Equal(6, records.Count);
+
+        // Every close points at an open that is on this page, and nothing is left hanging: a dispatch that returned is
+        // a dispatch that finished. An empty OpenSpans here is the check the whole span mechanism exists for.
+        var openIds = opens.Select(r => r.Id).ToHashSet();
+        Assert.All(closes, close => Assert.Contains(close.ParentId!.Value, openIds));
+        Assert.Empty(_signals.OpenSpans());
+
+        // The tree is the shape it was: one root, its edge, the capability under it — and closes are not nodes
+        // (SignalTree skips them by default, which is why the fork count did not double).
+        var root = Assert.Single(SignalTree.Build(records));
+        Assert.Equal("event", root.Record.Group);
+        var edge = Assert.Single(root.Children);
+        Assert.Equal("dispatch", edge.Record.Group);
+        Assert.Equal("capability", Assert.Single(edge.Children).Record.Group);
+    }
+
     [Fact]
     public async Task Channel_reply_capability_cannot_change_its_bound_destination()
     {

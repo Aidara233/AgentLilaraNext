@@ -15,7 +15,7 @@
    level, failures — narrows what is already loaded, so a chip does not cost a round trip. */
 
 import { h, clear, badge, clock, duration, kv } from '../ui.js';
-import { layout, ancestorsOf, descendantsOf, ROW_HEIGHT } from '../signals/trace.js';
+import { layout, ancestorsOf, descendantsOf, ROW_HEIGHT, ageText } from '../signals/trace.js';
 import { createGraph, createText } from '../signals/render.js';
 
 const LIMITS = [200, 500, 1000, 2000];
@@ -35,6 +35,7 @@ const state = {
   level: 'all',
   hidden: new Set(),
   onlyFailed: false,
+  onlyUnclosed: false,
   paused: false,
   autoscroll: true,
   selectedId: '',
@@ -58,6 +59,11 @@ export const signals = {
     let layoutResult = layout([]);
     let groups = [];
     let hoverIndex = -1;
+    // What the log says is still open. Kept apart from the window because it outlives it: an index entry is the
+    // only evidence that a span stuck for hours exists at all.
+    let openReport = { spans: [], total: 0, live: 0 };
+    // Rows that the "only unclosed" filter keeps: the unclosed openings and everything recorded inside them.
+    let unclosedKeep = new Set();
     // ---- panes ----
 
     const graphPane = h('div', { class: 'trace-graph' });
@@ -97,6 +103,13 @@ export const signals = {
       checked: state.autoscroll,
       onchange: (event) => { state.autoscroll = event.currentTarget.checked; },
     });
+    // The count that belongs at the top of the page, not in a footnote: it is what somebody opens this for.
+    const unclosedCount = h('span', { class: 'n' });
+    const unclosedToggle = h('input', {
+      type: 'checkbox',
+      checked: state.onlyUnclosed,
+      onchange: (event) => { state.onlyUnclosed = event.currentTarget.checked; render(); },
+    });
 
     const olderButton = h('button', {
       class: 'act', type: 'button', text: '更早', title: '按序号游标往前翻一页',
@@ -114,6 +127,7 @@ export const signals = {
       h('span', { class: 'field-label', text: '窗口' }), limitSelect,
       chips,
       h('label', { class: 'trace-chip' }, failedToggle, '只看失败'),
+      h('label', { class: 'trace-chip unclosed-chip' }, unclosedToggle, '未合拢 ', unclosedCount),
       h('label', { class: 'trace-chip' }, pausedToggle, '暂停'),
       h('label', { class: 'trace-chip' }, autoscrollToggle, '自动滚底'),
       h('div', { class: 'spacer' }),
@@ -158,6 +172,7 @@ export const signals = {
         window: page?.window ?? records.length,
       };
       await loadSteps();
+      await loadOpen();
       render();
       if (state.autoscroll) {
         graph.scrollToEnd();
@@ -179,6 +194,8 @@ export const signals = {
       records = [...page.records, ...records];
       bounds.first = records[0].sequence;
       bounds.earlier = page.earlier ?? 0;
+      // More records means the unclosed spans may now have their inside rows on this page too.
+      refreshKeep();
       render();
       // Keep the row under the reader's eye where it was: the page grew above it by `added` rows.
       graph.scroller.scrollTop += added * ROW_HEIGHT;
@@ -203,6 +220,26 @@ export const signals = {
       else if (keep) state.step = '';
     }
 
+    /**
+     * What the log says is still open. A separate question with its own verb: signals.open answers from the index,
+     * which outlives the window — the opening record of a span stuck for hours is long gone from here.
+     */
+    async function loadOpen() {
+      const report = await ctx.api.invoke('signals.open', { limit: 200 });
+      openReport = {
+        spans: report?.spans ?? [],
+        total: report?.total ?? 0,
+        live: report?.live ?? 0,
+      };
+      refreshKeep();
+      unclosedCount.textContent = String(openReport.total);
+      unclosedToggle.closest('.trace-chip')?.classList.toggle('warn-chip', openReport.total > 0);
+    }
+
+    function refreshKeep() {
+      unclosedKeep = descendantsOfRecords(records, openReport.spans.map((span) => String(span.id)));
+    }
+
     // ---- filtering and layout (client side, over what is loaded) ----
 
     function levelRank(level) {
@@ -217,7 +254,34 @@ export const signals = {
       if (state.hidden.has(record.group)) return false;
       if (state.onlyFailed && !FAILED.test(String(record.outcome ?? ''))) return false;
       if (state.level !== 'all' && levelRank(record.level) < levelRank(state.level)) return false;
+      // "Only what never finished": keep the unclosed openings and everything recorded inside them, so the
+      // picture still shows where each one stopped instead of a row of bare names.
+      if (state.onlyUnclosed && !unclosedKeep.has(String(record.id ?? ''))) return false;
       return true;
+    }
+
+    /**
+     * The set of records that belong to an unclosed span: its opening and everything descended from it. Computed
+     * from the raw parent field, not from the layout, because the filter runs before the layout exists.
+     */
+    function descendantsOfRecords(all, ids) {
+      const keep = new Set();
+      if (ids.length === 0) return keep;
+      const byParent = new Map();
+      for (const record of all) {
+        const parent = record.parent ? String(record.parent) : '';
+        if (!parent) continue;
+        if (!byParent.has(parent)) byParent.set(parent, []);
+        byParent.get(parent).push(String(record.id ?? ''));
+      }
+      const queue = [...ids];
+      while (queue.length > 0) {
+        const id = queue.shift();
+        if (keep.has(id)) continue;
+        keep.add(id);
+        queue.push(...(byParent.get(id) ?? []));
+      }
+      return keep;
     }
 
     function renderChips() {
@@ -241,7 +305,12 @@ export const signals = {
 
     function render() {
       const visible = records.filter(passes);
-      layoutResult = layout(visible);
+      // "now" is passed rather than read inside the layout so the age of an unclosed span can be tested without a
+      // clock; openIds is what signals.open reported, which decides live from never-closed.
+      layoutResult = layout(visible, {
+        nowMs: Date.now(),
+        openIds: new Set(openReport.spans.map((span) => String(span.id))),
+      });
       graph.setLayout(layoutResult);
       text.setLayout(layoutResult);
 
@@ -267,6 +336,14 @@ export const signals = {
 
       foot.replaceChildren(
         h('span', { text: `${visible.length} / ${records.length} 条显示` }),
+        // The one number that belongs first: what never finished. Red when there is any, quiet when there is none —
+        // and "none" is a real answer here, not an empty list nobody looked at.
+        h('span', {
+          class: openReport.total > 0 ? 'trace-foot-warn' : 'trace-foot-quiet',
+          text: openReport.total > 0
+            ? `未合拢 ${openReport.total}（其中在飞 ${openReport.live}）`
+            : '未合拢 0',
+        }),
         h('span', { text: `窗口 ${bounds.window} 条 · 更早还有 ${bounds.earlier} 条` }),
         h('span', { text: `车道 ${layoutResult.lanes.length} · 缺上游 ${layoutResult.orphaned}` }),
         layoutResult.span
@@ -348,6 +425,26 @@ export const signals = {
           ['父', record.parent ?? '（这一页里没有上游）'],
         ]));
 
+      // An opening record is the only place the page can say "this never finished", so the detail column says it —
+      // with how long, and with the last thing that happened inside it, which is the answer to "where".
+      const span = row.type === 'open' ? layoutResult.spans.get(row.id) : null;
+      if (span && span.closeIndex < 0) {
+        const known = openReport.spans.find((candidate) => String(candidate.id) === row.id);
+        detailPane.append(h('div', { class: 'trace-span-note' },
+          h('div', {
+            class: 'trace-span-state',
+            text: span.status === 'live'
+              ? `未合拢 ${ageText(span.ageMs)}：这一行还开着（进程仍在跑，或者这一手没写完）`
+              : `没合拢（${ageText(span.ageMs)}）：没有结束记录，写它的进程大概已经没了`,
+          }),
+          h('div', {
+            class: 'hint',
+            text: known?.last
+              ? `最后一步：${known.last.group} · ${known.last.name} · ${clock(known.last.at)}`
+              : '这个 span 里没有任何记录。',
+          })));
+      }
+
       const links = h('div', { class: 'trace-links' });
       if (row.parentIndex >= 0) {
         links.append(h('button', { class: 'act', type: 'button', text: '上游', onclick: () => select(row.parentIndex) }));
@@ -387,6 +484,7 @@ export const signals = {
       bounds.last = records[records.length - 1].sequence;
       bounds.window = page.window ?? bounds.window;
       await loadSteps();
+      await loadOpen();
       render();
       if (state.autoscroll) {
         graph.scrollToEnd();

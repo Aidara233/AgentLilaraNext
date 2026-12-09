@@ -139,14 +139,48 @@
 .trace-column-body { fill: rgba(255, 255, 255, .022); }
 .trace-column-separator { stroke: var(--line); stroke-dasharray: 3 3; stroke-width: 1; }
 
-/* A bar is how long a record took, drawn from the row where that time started down to the row where the
-   record was written. Colour follows the level, weight does not: thickness is not a second scale for
-   the same number. */
-.trace-bar { stroke: var(--ink-faint); stroke-width: 1.4; opacity: .5; }
-.trace-bar.lvl-info { stroke: var(--accent); }
-.trace-bar.lvl-warn { stroke: var(--warn); }
-.trace-bar.lvl-error { stroke: var(--bad); }
-.trace-bar-continues { stroke: var(--ink-faint); stroke-width: 1.4; }
+/* A span is one straight line from its open to its close, at the slot both ends share. Nothing else in this
+   file draws a vertical line, which is the point: a point record has no duration, and drawing one was the
+   previous version's problem. */
+.trace-span { stroke: var(--ink-faint); stroke-width: 1.4; opacity: .5; }
+.trace-span.lvl-info { stroke: var(--accent); }
+.trace-span.lvl-warn { stroke: var(--warn); }
+.trace-span.lvl-error { stroke: var(--bad); }
+
+/* Unclosed: dashed, because the end of it is not a fact — the work has not finished, or its ending was never
+   written. The two are drawn differently: amber for "still running here", grey for "never coming back". */
+.trace-span-unclosed { stroke-dasharray: 4 3; opacity: .85; }
+.trace-span-unclosed.live { stroke: var(--warn); }
+.trace-span-unclosed.gone { stroke: var(--ink-faint); }
+
+.trace-age { font-size: 10.5px; fill: var(--warn); }
+.trace-age.gone { fill: var(--ink-faint); }
+
+/* The strip one row past the last record: where "still open" reaches. Naming it keeps the end of the graph
+   from being read as the end of the work. */
+.trace-now { stroke: var(--line); stroke-width: 1; stroke-dasharray: 2 4; }
+.trace-now-label { font-size: 10.5px; fill: var(--ink-faint); }
+
+/* The tick an arrow lands on, so the arrowhead points at a lane rather than at empty space. */
+.trace-arrival { fill: var(--ink-dim); opacity: .8; }
+
+/* Three kinds of node, three shapes: hollow for an opening, filled for a close, small for a point. Colour is
+   the level and never the only signal. */
+.trace-node { fill: var(--ink-faint); }
+.trace-node.lvl-info { fill: var(--accent); }
+.trace-node.lvl-warn { fill: var(--warn); }
+.trace-node.lvl-error { fill: var(--bad); }
+.trace-node.lvl-debug { fill: var(--ink-faint); opacity: .7; }
+.trace-node-open { fill: none; stroke: var(--accent); stroke-width: 1.5; }
+.trace-node-open.lvl-warn { stroke: var(--warn); }
+.trace-node-open.lvl-error { stroke: var(--bad); }
+.trace-node-ring { fill: none; stroke: var(--accent); stroke-width: 1; opacity: .75; }
+.trace-node-close { fill: var(--ok); }
+.trace-node-close.lvl-warn { fill: var(--warn); }
+.trace-node-close.lvl-error { fill: var(--bad); }
+.trace-node-point { opacity: .9; }
+.trace-node-hollow { fill: none; stroke: var(--warn); stroke-width: 1.5; }
+.trace-node-quiet { fill: none; stroke: var(--ink-faint); stroke-width: 1.2; }
 
 .trace-arrow { stroke: var(--ink-faint); stroke-width: 1.2; opacity: .6; }
 .trace-arrow.lvl-info { stroke: var(--accent); }
@@ -215,6 +249,28 @@
 
 .trace-text-row.lvl-warn .trace-outcome { color: var(--warn); }
 .trace-text-row.lvl-error .trace-outcome { color: var(--bad); }
+
+/* The glyph before the name says which of the three kinds it is; the row's left edge says the same thing in
+   colour for anybody who reads faster than they read glyphs. */
+.trace-text-row.open .trace-name { color: var(--accent); }
+.trace-text-row.close .trace-name { color: var(--ink); }
+.trace-text-row.point .trace-name { color: var(--ink-dim); }
+
+/* What never finished, at the top of the page and in the footer: the count is the reason somebody opens this. */
+.trace-chip.unclosed-chip.warn-chip { color: var(--warn); border-color: #55431c; background: #241f11; }
+.trace-foot-warn { color: var(--warn); }
+.trace-foot-quiet { color: var(--ink-faint); }
+
+.trace-span-note {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-left: 3px solid var(--warn);
+  background: #241f11;
+  border-radius: 0 6px 6px 0;
+}
+
+.trace-span-state { color: var(--warn); font-size: 12px; }
+.trace-span-note .hint { margin-top: 4px; }
 
 .trace-content-dim .trace-text-row:not(.lit) { opacity: .35; }
 

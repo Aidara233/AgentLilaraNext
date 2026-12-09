@@ -105,6 +105,71 @@ public sealed class SignalLogTests : IDisposable
         await signals.DisposeAsync();
     }
 
+    /// <summary>
+    /// The index that makes "stuck" visible has to survive the two things that would otherwise erase it: the window
+    /// rotating, and the level gate. Both are silent by nature, which is why they are asserted here rather than
+    /// believed.
+    /// </summary>
+    [Fact]
+    public async Task An_open_record_outlives_the_window_and_the_level_gate_until_its_close_arrives()
+    {
+        // 1. The gate. A point at Info is dropped by a log set to Error; an opening at Info is not, because without
+        //    it there is nothing to notice is stuck.
+        var gated = SignalLog.Open(null, new SignalLogOptions(SignalLevel.Error, MemoryWindow: 4));
+        var gatedOpening = Guid.NewGuid();
+        gated.Write(new SignalRecord
+        {
+            Id = gatedOpening, Type = SignalTypes.Open, Group = "session", Name = "s-gated",
+            Outcome = SignalTypes.InFlight, Level = SignalLevel.Info
+        });
+        gated.Write(new SignalRecord { Group = "module", Name = "noise", Level = SignalLevel.Info });
+        Assert.DoesNotContain(gated.Snapshot(), record => record.Type == SignalTypes.Point);
+        Assert.Contains(gated.Snapshot(), record => record.Id == gatedOpening);
+        await gated.DisposeAsync();
+
+        // 2. The window. Two slots rotate the opening out of the window; the index still has it, because the one
+        //    record somebody needs is precisely the one that has been pushed out by newer traffic.
+        var rotating = SignalLog.Open(null, new SignalLogOptions(SignalLevel.Info, MemoryWindow: 2));
+        var opening = Guid.NewGuid();
+        rotating.Write(new SignalRecord
+        {
+            Id = opening, Type = SignalTypes.Open, Group = "session", Name = "s-1",
+            Outcome = SignalTypes.InFlight, Level = SignalLevel.Info
+        });
+        for (var index = 0; index < 4; index++)
+            rotating.Write(new SignalRecord { Group = "module", Name = $"noise-{index}", Level = SignalLevel.Info });
+
+        Assert.DoesNotContain(rotating.Snapshot(), record => record.Id == opening);
+        Assert.Contains(rotating.OpenSpans(), record => record.Id == opening);
+
+        rotating.Write(new SignalRecord
+        {
+            ParentId = opening, Type = SignalTypes.Close, Group = "session", Name = "s-1",
+            Outcome = "ok", Level = SignalLevel.Info, DurationMs = 10
+        });
+        Assert.Empty(rotating.OpenSpans());
+        // The close is in the window although it carries the same Info level the gate above was dropping.
+        Assert.Contains(rotating.Snapshot(), record => record.Type == SignalTypes.Close);
+        await rotating.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task The_index_admits_when_it_is_full_instead_of_quietly_forgetting_spans()
+    {
+        var signals = SignalLog.Open(null, new SignalLogOptions(SignalLevel.Info, MemoryWindow: 8));
+        for (var index = 0; index < 513; index++)
+            signals.Write(new SignalRecord
+            {
+                Type = SignalTypes.Open, Group = "session", Name = $"s-{index}", Level = SignalLevel.Info
+            });
+
+        // Five hundred and twelve is the ceiling, and the five hundred and thirteenth is not silently dropped:
+        // the log says once that some stuck work will no longer be reported.
+        Assert.Equal(512, signals.OpenSpans().Count);
+        Assert.Equal(1, signals.Snapshot().Count(record => record.Name == "open.index.full"));
+        await signals.DisposeAsync();
+    }
+
     private sealed class GraphBindingProxy : IInstanceBindings
     {
         private IInstanceBindings? _inner;

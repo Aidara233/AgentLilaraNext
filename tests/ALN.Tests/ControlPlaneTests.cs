@@ -447,6 +447,85 @@ public sealed class ControlPlaneTests : IDisposable
         Assert.Equal(10.0, steps[1].GetProperty("durationMs").GetDouble(), 1);
     }
 
+    [Fact]
+    public async Task The_open_list_names_what_is_running_and_where_it_stopped()
+    {
+        var plane = SignalsPlane();
+        var opening = Guid.NewGuid();
+        _signals.Write(new SignalRecord
+        {
+            Id = opening, Type = SignalTypes.Open, Group = "session", Name = "s-1", StepId = FirstStep,
+            From = "session#a", To = "model:p1", Mechanism = "session.turn", Outcome = SignalTypes.InFlight,
+            Level = SignalLevel.Info
+        });
+        _signals.Write(new SignalRecord
+        {
+            ParentId = opening, Type = SignalTypes.Point, Group = "model", Name = "p1", StepId = FirstStep,
+            From = "session", To = "model:p1", Mechanism = "model.request", Outcome = "ok", Level = SignalLevel.Info
+        });
+
+        var listed = await plane.InvokeAsync(User(Capabilities.SignalsRead), CoreActions.SignalsOpen,
+            JsonSerializer.SerializeToElement(new { }), default);
+        Assert.True(listed.Ok, listed.Error?.Message);
+
+        var span = Assert.Single(listed.Value.GetProperty("spans").EnumerateArray().ToArray());
+        Assert.Equal(opening, span.GetProperty("id").GetGuid());
+        // The index still holds it: this process opened it and has not closed it, so it may simply be running.
+        Assert.Equal("live", span.GetProperty("status").GetString());
+        Assert.Equal("session.turn", span.GetProperty("mechanism").GetString());
+        // Where it stopped: the last record written inside it, not a guess from timestamps.
+        Assert.Equal("p1", span.GetProperty("last").GetProperty("name").GetString());
+        Assert.Equal("model.request", span.GetProperty("last").GetProperty("mechanism").GetString());
+        Assert.Equal(1, listed.Value.GetProperty("total").GetInt32());
+        Assert.Equal(1, listed.Value.GetProperty("live").GetInt32());
+    }
+
+    [Fact]
+    public async Task A_window_that_remembers_an_open_it_cannot_close_says_never_closed()
+    {
+        var opening = Guid.NewGuid();
+        var at = DateTimeOffset.UtcNow.AddMinutes(-5);
+        var records = new SignalRecord[]
+        {
+            new()
+            {
+                Id = opening, Type = SignalTypes.Open, Group = "event", Name = "adapter.envelope", StepId = FirstStep,
+                From = "adapter.file#f-1", Outcome = SignalTypes.InFlight, Level = SignalLevel.Info, At = at, Sequence = 1
+            },
+            new()
+            {
+                Id = Guid.NewGuid(), ParentId = opening, Type = SignalTypes.Point, Group = "dispatch", Name = "edge",
+                StepId = FirstStep, From = "adapter.file#f-1", Mechanism = "emit", Outcome = "ok",
+                Level = SignalLevel.Info, At = at.AddMinutes(1), Sequence = 2
+            }
+        };
+        var log = new WindowOnlySignals(records);
+        var plane = new ControlPlane(new CollectingAudit(_audit), log);
+        Assert.True(CoreActions.RegisterAll(plane, new FakeAdapters(), new FakeChannels(), new FakeModels(null), log,
+            new FakeGraph(), new FakeParameters()).Ok);
+
+        var listed = await plane.InvokeAsync(User(Capabilities.SignalsRead), CoreActions.SignalsOpen,
+            JsonSerializer.SerializeToElement(new { }), default);
+        Assert.True(listed.Ok, listed.Error?.Message);
+
+        var span = Assert.Single(listed.Value.GetProperty("spans").EnumerateArray().ToArray());
+        // The window has the opening and nothing will ever close it — a different fact from "still running", and the
+        // page draws it differently because of this word.
+        Assert.Equal("never-closed", span.GetProperty("status").GetString());
+        Assert.Equal(0, listed.Value.GetProperty("live").GetInt32());
+        Assert.InRange(span.GetProperty("ageMs").GetDouble(), 290_000, 310_000);
+        Assert.Equal("edge", span.GetProperty("last").GetProperty("name").GetString());
+    }
+
+    /// <summary>A log with a window but no index: it knows openings and cannot say whether they are still held.</summary>
+    private sealed class WindowOnlySignals(params SignalRecord[] records) : ISignalLog
+    {
+        public SignalLevel MinLevel => SignalLevel.Debug;
+        public bool IsEnabled(SignalLevel level) => true;
+        public void Write(SignalRecord record) { }
+        public IReadOnlyList<SignalRecord> Snapshot() => records;
+    }
+
     /// <summary>包维护面，什么也不做：这条测试问的是动作表，不是加载器。</summary>
     private sealed class FakePackages : IModulePackageMaintenance
     {
