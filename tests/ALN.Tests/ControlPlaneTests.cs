@@ -272,6 +272,31 @@ public sealed class ControlPlaneTests : IDisposable
     }
 
     [Fact]
+    public async Task Identity_is_a_third_gate_that_no_level_reaches_past()
+    {
+        // Some limits are about who is asking, not how deep they are. A coin handed to the purse is a person deciding
+        // to give one; the highest level a model can hold must not turn that into the model's decision.
+        var plane = new ControlPlane(new CollectingAudit(_audit), _signals);
+        Assert.True(plane.Register(new("demo.gift", "Only a person hands this over.", "demo.read", true,
+                MinLevel: AccessLevel.Agent, Only: [ActorKind.User]),
+            (_, _) => ValueTask.FromResult(Result<JsonElement>.Success(JsonSerializer.SerializeToElement(new { ok = 1 })))).Ok);
+
+        var model = new Actor("model", ActorKind.Model, [Actor.Any], AccessLevel.Framework);
+        var refused = await plane.InvokeAsync(model, "demo.gift", default, default);
+
+        Assert.Equal(ErrorCode.Denied, refused.Error!.Code);
+        Assert.Contains("who is asking", refused.Error.Message, StringComparison.Ordinal);
+        Assert.Contains("does not reach it", refused.Error.Message, StringComparison.Ordinal);
+        // The refusal is recorded like every other one, and it does not read like a missing grant.
+        Assert.Contains(_signals.Snapshot(), r => r.Name == "demo.gift" && r.Outcome == "denied");
+        Assert.DoesNotContain("lacks capability", refused.Error.Message, StringComparison.Ordinal);
+
+        // A person at a *lower* level is exactly who this was written for.
+        var person = new Actor("alice", ActorKind.User, [Actor.Any], AccessLevel.Agent);
+        Assert.True((await plane.InvokeAsync(person, "demo.gift", default, default)).Ok);
+    }
+
+    [Fact]
     public void The_framework_level_is_the_one_that_reaches_everything()
     {
         // The fourth level is not a bigger "full": it is the answer to "may anything at all reach this". A behaviour

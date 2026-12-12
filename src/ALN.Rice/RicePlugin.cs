@@ -175,8 +175,10 @@ public static class RiceActions
         ArgumentNullException.ThrowIfNull(plane);
 
         var add = plane.Register(
-            new ActionDescriptor(Add, "往米缸里补饭（商店脚本走这里）", Control, Mutating: true,
-                ParamsJson: ParamsJson, Subject: "bites"),
+            new ActionDescriptor(Add, "往米缸里补饭（商店脚本走这里；模型任何等级都不能调）", Control, Mutating: true,
+                ParamsJson: ParamsJson, Subject: "bites",
+                // 同硬币：补饭是"谁把饭端过来"的身份问题，不是深度问题。模型补自己的饭就是给自己开伙。
+                Only: [ActorKind.User, ActorKind.Script, ActorKind.System]),
             async (actor, arguments, cancellationToken) =>
             {
                 var (bites, reason, error) = Read(arguments);
@@ -191,8 +193,9 @@ public static class RiceActions
         if (!add.Ok) return add;
 
         var take = plane.Register(
-            new ActionDescriptor(Take, "从米缸里拿走饭（要 full）", Control, Mutating: true,
-                ParamsJson: ParamsJson, Subject: "bites"),
+            new ActionDescriptor(Take, "从米缸里拿走饭（要 framework；模型不能调：扣饭是结算的事）", Control, Mutating: true,
+                ParamsJson: ParamsJson, Subject: "bites",
+                Only: [ActorKind.User, ActorKind.Script, ActorKind.System]),
             async (actor, arguments, cancellationToken) =>
             {
                 var (bites, reason, error) = Read(arguments);
@@ -208,7 +211,9 @@ public static class RiceActions
 
         var waive = plane.Register(
             new ActionDescriptor(Waive, "让接下来 N 轮不扣米缸：今日免单，或者一笔临时白饭", Control, Mutating: true,
-                ParamsJson: WaiveParamsJson, Subject: "bites"),
+                ParamsJson: WaiveParamsJson, Subject: "bites",
+                // 免单是凭空给出"免费额度"，同样是身份问题：发白饭的是人或者商店，不是吃饭的那一方。
+                Only: [ActorKind.User, ActorKind.Script, ActorKind.System]),
             async (actor, arguments, cancellationToken) =>
             {
                 var now = (time ?? TimeProvider.System).GetLocalNow();
@@ -251,8 +256,9 @@ public static class RiceActions
         if (!waive.Ok) return waive;
 
         var unwaive = plane.Register(
-            new ActionDescriptor(Unwaive, "撤销一条免单（要 full）", Control, Mutating: true,
-                ParamsJson: UnwaiveParamsJson, Subject: "id"),
+            new ActionDescriptor(Unwaive, "撤销一条免单（要 framework；模型不能调）", Control, Mutating: true,
+                ParamsJson: UnwaiveParamsJson, Subject: "id",
+                Only: [ActorKind.User, ActorKind.Script, ActorKind.System]),
             async (actor, arguments, cancellationToken) =>
             {
                 var id = arguments.TryGetProperty("id", out var named) ? named.GetString() : null;

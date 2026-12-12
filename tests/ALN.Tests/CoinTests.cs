@@ -1,3 +1,4 @@
+using System.Text.Json;
 using ALN.Commands;
 using ALN.Contracts;
 using ALN.Contracts.Models;
@@ -205,6 +206,37 @@ public sealed class CoinTests
         Assert.Contains("只能买一次", second.Error!.Message);
         Assert.True(other.Ok, other.Error?.Message);        // the limit is per Session, not per purse
         Assert.Equal(80, (await Ledger().ReadAsync(default)).Value!.Balance);
+    }
+
+    [Fact]
+    public async Task A_model_is_never_allowed_to_move_money_whatever_its_level()
+    {
+        // 身份，不是深度。把钱加进钱包是"某个人决定递过来一枚"或"框架自己结算"——把等级抬到最高也不能让它变成
+        // 模型的决定，否则模型就是在给自己筹钱，而这正是等级存在的理由。
+        var ledger = Ledger();
+        var plane = new ControlPlane(new SilentAudit(), SignalLog.Open(null));
+        Assert.True(CoinActions.Register(plane, ledger).Ok);
+
+        // Framework is the highest level there is, and the level built-in scripts hold. It still does not buy this.
+        var model = new Actor("model:s-1", ActorKind.Model, [Actor.Any], AccessLevel.Framework);
+        var refused = await plane.InvokeAsync(model, CoinActions.Credit,
+            JsonSerializer.SerializeToElement(new { amount = 5, reason = "给自己加钱" }), default);
+
+        Assert.False(refused.Ok);
+        Assert.Equal(ErrorCode.Denied, refused.Error!.Code);
+        Assert.Contains("who is asking", refused.Error.Message, StringComparison.Ordinal);
+        Assert.Contains("does not reach it", refused.Error.Message, StringComparison.Ordinal);
+
+        // Nothing moved.
+        var balance = await plane.InvokeAsync(model, CoinActions.Balance,
+            JsonSerializer.SerializeToElement(new { }), default);
+        Assert.True(balance.Ok, balance.Error?.Message);
+        Assert.Equal(0, balance.Value.GetProperty("balance").GetInt64());
+
+        // A person may: the card on disk is the decision, and the level says how deep that reaches.
+        var person = new Actor("aidara", ActorKind.User, [Actor.Any], AccessLevel.Framework);
+        Assert.True((await plane.InvokeAsync(person, CoinActions.Credit,
+            JsonSerializer.SerializeToElement(new { amount = 3, reason = "人给的一枚" }), default)).Ok);
     }
 
     [Fact]
@@ -451,5 +483,11 @@ public sealed class CoinTests
             try { return await body(cancellationToken); }
             finally { _gate.Release(); }
         }
+    }
+
+    /// <summary>An audit sink that keeps nothing: these tests read the answer, not the record.</summary>
+    private sealed class SilentAudit : IAuditSink
+    {
+        public ValueTask AppendAsync(AuditRecord record, CancellationToken cancellationToken) => ValueTask.CompletedTask;
     }
 }

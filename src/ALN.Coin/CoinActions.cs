@@ -127,8 +127,11 @@ public static class CoinActions
         if (!bill.Ok) return bill;
 
         var credit = plane.Register(
-            new ActionDescriptor(Credit, "给钱包加钱（脚本的备用资金走这里）", Control, Mutating: true,
-                ParamsJson: ParamsJson, Subject: "amount"),
+            new ActionDescriptor(Credit, "给钱包加钱（脚本的备用资金走这里；**模型任何等级都不能调**）", Control, Mutating: true,
+                ParamsJson: ParamsJson, Subject: "amount",
+                // 身份，不是深度：把钱加进钱包是"某个人决定把一枚递过来"或"框架自己结算"，永远不是模型的决定。
+                // 把等级抬得再高也不能让它变成模型的——那样它就是给自己筹钱，而这正是等级存在的理由。
+                Only: [ActorKind.User, ActorKind.Script, ActorKind.System]),
             async (actor, arguments, cancellationToken) =>
             {
                 var (amount, reason, error) = ReadAmount(arguments);
@@ -142,8 +145,9 @@ public static class CoinActions
         if (!credit.Ok) return credit;
 
         var debit = plane.Register(
-            new ActionDescriptor(Debit, "从钱包扣钱（要 full）", Control, Mutating: true,
-                ParamsJson: ParamsJson, Subject: "amount"),
+            new ActionDescriptor(Debit, "从钱包扣钱（要 framework；模型不能调：花钱要有花的地方，扣钱是结算的事）", Control, Mutating: true,
+                ParamsJson: ParamsJson, Subject: "amount",
+                Only: [ActorKind.User, ActorKind.Script, ActorKind.System]),
             async (actor, arguments, cancellationToken) =>
             {
                 var (amount, reason, error) = ReadAmount(arguments);

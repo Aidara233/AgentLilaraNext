@@ -121,6 +121,20 @@ public sealed class ControlPlane(IAuditSink audit, ISignalLog signalLog) : ICont
         // Read before the call: a handler that fails may still have changed something, and the thing it was asked to
         // change is the half of the story that survives.
         var subject = SubjectOf(entry.Descriptor, arguments);
+        // Three gates, and they answer three different questions: is this your kind of work (the grant), are you deep
+        // enough (the verb's own required level), and was this yours to decide at all (identity). The third is the one
+        // no level can buy: a model that minted its own coins would be funding itself, whatever level it was handed.
+        if (entry.Descriptor.Only is { } only && !only.Contains(actor.Kind))
+        {
+            var notYours = $"Actor {actor.Id} is {actor.Kind}, and {actionId} is not something a {actor.Kind} does — "
+                + $"it is limited to {string.Join(", ", only)}. This is about who is asking, not how deep they are: "
+                + "a higher level does not reach it.";
+            await audit.AppendAsync(new(DateTimeOffset.UtcNow, Guid.Empty, actor.Id,
+                new Address("control", "action", actionId), actionId, "denied", Describe(subject, notYours)),
+                cancellationToken).ConfigureAwait(false);
+            await RecordAsync(actor, actionId, "denied", subject, notYours, cancellationToken).ConfigureAwait(false);
+            return Result<JsonElement>.Failure(new(ErrorCode.Denied, notYours));
+        }
         // One gate, answered by the descriptor: is this your kind of work (the grant), and are you deep enough (the
         // verb's own required level — `MinLevel` when it says one, the family's level otherwise). It used to also ask
         // <see cref="AccessLevels.Of"/> through <see cref="Actor.Allows"/>, which made the family's depth a second,

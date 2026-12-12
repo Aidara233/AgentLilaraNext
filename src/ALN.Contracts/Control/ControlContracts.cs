@@ -265,7 +265,18 @@ public sealed record Actor(string Id, ActorKind Kind, IReadOnlyList<string> Capa
 /// <c>modules.control</c>.
 /// </param>
 public sealed record ActionDescriptor(string Id, string Summary, string Capability, bool Mutating,
-    string? ParamsJson = null, string? Subject = null, AccessLevel? MinLevel = null, string? AssignsLevel = null)
+    string? ParamsJson = null, string? Subject = null, AccessLevel? MinLevel = null, string? AssignsLevel = null,
+    /// <summary>
+    /// Which <see cref="ActorKind"/>s may call this **at all**, whatever their level. The two gates before this one ask
+    /// "is it your kind of work" and "are you deep enough"; this one asks "was this even yours to decide".
+    ///
+    /// It exists because some limits are about <b>identity</b> and not about trust: a coin given to the purse is a
+    /// person deciding to hand one over, and no level can make that a model's decision — a model at framework that
+    /// could credit its own purse would be funding itself, which is exactly the thing the levels were built to stop.
+    /// Lowering the level would not express that; raising the level must not erase it. Null means "anybody who clears
+    /// the other two gates".
+    /// </summary>
+    IReadOnlyList<ActorKind>? Only = null)
 {
     /// <summary>The level a caller must be at: the table answers for the family, this answers for the verb.</summary>
     public AccessLevel RequiredLevel => MinLevel ?? AccessLevels.Of(Capability);
