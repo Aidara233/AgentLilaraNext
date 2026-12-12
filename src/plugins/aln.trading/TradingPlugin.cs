@@ -23,7 +23,7 @@ public sealed class TradingPlugin : IModulePlugin
     /// <summary>Must match <c>plugin.json</c> field for field; the loader compares them and refuses a package that lies.</summary>
     public ModulePackageManifest Manifest { get; } = new(
         PackageId,
-        "1.2.0",
+        "1.3.0",
         ModulePackageKind.Plugin,
         Provides: [],
         Dependencies: [],
