@@ -102,6 +102,12 @@ public static class AccessLevels
         // `coin.control`——它**没有**登记在这张表里，因此是 full，也就是"只有 full 的脚本或人手写的卡能动钱"。
         // 一个能力族两头不一样深，在这里不是例外而是常态：读的是账，写的是钱（docs/33 §3、§9）。
         ["coin.read"] = AccessLevel.Agent,
+        // 模拟盘的读与管，同一族两头不一样深：看账（`trading.account` / `trading.bill`）是助手该答的问题，而
+        // "哪些票可以买"是一次决定以后会花掉真硬币的动作，留在 operator。名字进这张表而不是留在"未知即 full"的
+        // 默认上，是因为 `Actor.Allows` 用的是这张表：不进表的话，`MinLevel: operator` 的动词会被要求 full，
+        // 两个闸门就会互相矛盾（docs/35 §4）。
+        ["trading.read"] = AccessLevel.Agent,
+        ["trading.manage"] = AccessLevel.Operator,
         // 唯一没有跟着降的一格，也是唯一一格"不是改进程、而是决定以后谁的话算数"的：给人定级。
         // 升一个陌生人的等级，等于把指令系统交给他；而这件事没有"问自己人"的机制可以兜底——会话可以提别人，
         // 那就等于一条群消息能把一个人提拔成 operator。所以它留在人这边。

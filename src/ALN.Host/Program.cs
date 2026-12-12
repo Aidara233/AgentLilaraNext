@@ -316,6 +316,11 @@ var hostServices = new HostServiceProvider(
     // contract so that nothing which identifies a speaker can rebuild the table underneath itself.
     (typeof(IPersonDirectory), personDirectory),
     (typeof(IPersonDirectoryReload), personDirectory),
+    // The far side as a handle. A module that wants a page, an API or a quote has to fetch through the same gates as
+    // everything else — target name, method, origin, ceiling, rate, deadline — instead of shipping its own HttpClient
+    // that nobody wrote a policy for. Reading only: `INetTargetEditing` stays with the control plane, so a plugin can
+    // make calls but cannot repoint where they go.
+    (typeof(INetAccess), netAccess),
     (typeof(ModuleHostPaths), new ModuleHostPaths(AppContext.BaseDirectory, data.Root)));
 var moduleServices = new ModuleServiceRegistry(hostServices);
 var moduleUnloads = new ModuleUnloadCoordinator();
@@ -416,6 +421,14 @@ if (!qqPackage.Ok || qqPackage.Value is null)
     return 1;
 }
 
+// The purse's narrow port is published *here*, before any dropped package is loaded, and that ordering is the point:
+// a plugin finds host services by looking them up while it starts, so a port that is published later is a port that is
+// missing at the exact moment a package asks for it. This used to be created down beside the shelf, 100 lines further
+// down — which is why `aln.trading` refused to open with "this host has no ICoinWallet" while the host had one the whole
+// time. Anything a package may look up has to be in the table before this loop runs.
+var coinLedger = new ALN.Coin.CoinLedger(stateStore, storage, signalLog, auditSink);
+hostServices.Publish(typeof(ICoinWallet), new ALN.Coin.CoinWalletPort(coinLedger));
+
 // Modules the operator dropped in live under the data root, not next to the binary: an upgrade replaces the
 // binary directory, and a plugin is not part of the upgrade. A broken one is reported and skipped — a
 // third-party package must not be able to stop the host from starting.
@@ -424,6 +437,31 @@ foreach (var dropped in await DroppedModules.LoadAsync(modulePackages, Path.Comb
     // The folder the operator wrote, not the version directory: a receipt that says "from 1.1.0" reads like the
     // package is called 1.1.0.
     var folder = Path.GetFileName(dropped.RootDirectory ?? dropped.Directory);
+    // Both outcomes go into the signal log, not only the console: "why is that package's tool missing from the list"
+    // was answered this week by grepping a log that had never been written, because the skip reason only ever reached
+    // stderr of a terminal that had since closed. A receipt line is a note to whoever was watching; a signal survives.
+    signalLog.Write(new SignalRecord
+    {
+        Group = "module",
+        Name = dropped.Loaded ? "plugin.loaded" : "plugin.skipped",
+        From = folder,
+        Mechanism = "module",
+        Outcome = dropped.Loaded ? "loaded" : "skipped",
+        Level = dropped.Loaded ? SignalLevel.Info : SignalLevel.Warn,
+        Detail = dropped.Loaded
+            ? new Dictionary<string, string>
+            {
+                ["id"] = dropped.Manifest!.Id,
+                ["version"] = dropped.Manifest.Version
+            }
+            : new Dictionary<string, string>
+            {
+                ["error"] = dropped.Failure?.Message ?? "unknown",
+                ["detail"] = (dropped.Failure?.Detail ?? "").Length > 400
+                    ? (dropped.Failure?.Detail ?? "")[..400]
+                    : dropped.Failure?.Detail ?? ""
+            }
+    });
     if (dropped.Loaded) restore.Note("modules", $"plugin {dropped.Manifest!.Id} {dropped.Manifest.Version} from {folder}");
     else Console.Error.WriteLine($"plugin skipped: {folder} — {dropped.Failure?.Message} {dropped.Failure?.Detail}".TrimEnd());
 }
@@ -507,10 +545,11 @@ Console.WriteLine($"instructions: prefix '{commandOptions.Prefix}', {commandRegi
 
 // The purse: Lilara's own money, one number for the whole framework. The shelf and the bag are separate files, and
 // what a purchase yields is decided by the good's script — never by the catalogue.
+// `coinLedger` (and the narrow `ICoinWallet` port over it) was created above, before the dropped packages load: a
+// package that wants to take coins has to find that port while it starts, not later.
 var coinScripts = new ALN.Coin.GraphCoinScripts(graph);
 var coinCatalogue = ALN.Coin.CoinCatalogueFile.Load(data.Root, coinScripts);
 foreach (var issue in coinCatalogue.Issues) Console.WriteLine($"market: {issue}");
-var coinLedger = new ALN.Coin.CoinLedger(stateStore, storage, signalLog, auditSink);
 var coinMarket = new ALN.Coin.CoinMarket(coinLedger, coinCatalogue, coinScripts);
 // A coin somebody gives Lilara is a fact about a conversation as well as about the purse, so it is announced into the
 // Session behind whichever Channel that instruction arrived in. Built here because the two ends it needs — a Channel to
@@ -1164,6 +1203,29 @@ static string[] ScopesOf(JsonElement config) =>
 
 sealed class HostServiceProvider(params (Type Type, object Service)[] services) : IServiceProvider
 {
-    private readonly IReadOnlyDictionary<Type, object> _services = services.ToDictionary(x => x.Type, x => x.Service);
-    public object? GetService(Type serviceType) => _services.GetValueOrDefault(serviceType);
+    private readonly Dictionary<Type, object> _services = services.ToDictionary(x => x.Type, x => x.Service);
+
+    public object? GetService(Type serviceType)
+    {
+        // Locked because <see cref="Publish"/> can still add one after this table was written: a reader that misses an
+        // entry by arriving mid-write would be told "this host does not expose X" about a host that does.
+        lock (_services) return _services.GetValueOrDefault(serviceType);
+    }
+
+    /// <summary>
+    /// Publishes one service after the table was built, for the ports whose owner does not exist yet when the table is
+    /// written. The alternative was to build the owner early — the coin ledger far from the shelf, the script host and
+    /// the bill it explains — which is a worse lie than a table that grows once during startup.
+    ///
+    /// Twice is a mistake, not an update: a service table where the last writer wins is how two owners of the same
+    /// port never find out.
+    /// </summary>
+    public void Publish(Type type, object service)
+    {
+        lock (_services)
+        {
+            if (!_services.TryAdd(type, service))
+                throw new InvalidOperationException($"Host service already published: {type.Name}");
+        }
+    }
 }

@@ -45,5 +45,7 @@
     <ProjectReference Include="..\..\samples\plugins\sample.environment\SampleEnvironment.csproj" />
     <!-- The document plugin ships as a package too, so its tools are tested against the real byte port. -->
     <ProjectReference Include="..\..\src\plugins\aln.documents\Aln.Documents.csproj" />
+    <!-- The trading desk is arithmetic over two ports, so it is tested with both faked: no network, no purse. -->
+    <ProjectReference Include="..\..\src\plugins\aln.trading\Aln.Trading.csproj" />
   </ItemGroup>
 </Project>
