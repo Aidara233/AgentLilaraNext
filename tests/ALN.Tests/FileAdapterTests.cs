@@ -267,15 +267,24 @@ public sealed class FileAdapterTests : IDisposable
     [Fact]
     public void Data_directory_resolves_relative_path_from_current_directory()
     {
-        var current = Environment.CurrentDirectory;
+        // The property under test is "a relative path is resolved against the process's current directory", and the test
+        // uses that directory — it just does not *change* it. It used to: it reassigned Environment.CurrentDirectory
+        // (process-wide state) for the duration of the test, and xUnit runs classes in parallel, so a builder elsewhere
+        // in this process could be watching the directory at the moment it was deleted. The symptom was an unrelated
+        // MediaEndpointTests failure about a missing temp path, once in a few runs.
+        //
+        // A unique name under the directory that is already current proves the same thing and touches nothing global.
+        var name = "aln-relative-" + Guid.NewGuid().ToString("N");
+        var data = DataDirectory.Open(name);
         try
         {
-            Environment.CurrentDirectory = _directory;
-            var data = DataDirectory.Open("relative-data");
-            Assert.Equal(Path.Combine(_directory, "relative-data"), data.Root);
+            Assert.Equal(Path.Combine(Environment.CurrentDirectory, name), data.Root);
             Assert.True(Directory.Exists(data.Root));
         }
-        finally { Environment.CurrentDirectory = current; }
+        finally
+        {
+            if (Directory.Exists(data.Root)) Directory.Delete(data.Root, recursive: true);
+        }
     }
 
     [Fact]
