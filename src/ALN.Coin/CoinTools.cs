@@ -76,8 +76,13 @@ public sealed class CoinToolSource(CoinLedger ledger, CoinMarket market) : ISess
                 ActsExternally: false),
             new(new Tool(Bag, (call, ct) => ShowBagAsync(ct)), BagDefinition,
                 ActsExternally: false),
-            new(new Tool(Buy, (call, ct) => BuyAsync(call, session, channel, ct)), BuyDefinition),
-            new(new Tool(Use, (call, ct) => UseAsync(call, session, ct)), UseDefinition),
+            // Buying and using are operator's (2026-12-12, docs/07 §9): the internal economy — a price stands in front
+            // of every purchase, so it is "not casual", and it cannot change the balance except by paying that price,
+            // so it is "not dangerous". Looking stays an agent's work.
+            new(new Tool(Buy, (call, ct) => BuyAsync(call, session, channel, ct)), BuyDefinition,
+                MinLevel: AccessLevel.Operator),
+            new(new Tool(Use, (call, ct) => UseAsync(call, session, ct)), UseDefinition,
+                MinLevel: AccessLevel.Operator),
             // Free for the same reason the price is: "how much did I spend on that" is a question the purse exists to
             // answer, and one that costs a coin to ask is a question the model learns not to ask.
             new(new Tool(Ledger, (call, ct) => ShowBillAsync(call, ct)), BillDefinition, ActsExternally: false)

@@ -182,6 +182,26 @@ public sealed class CoinReadTests
     }
 
     [Fact]
+    public async Task The_money_tools_state_their_level_instead_of_letting_the_default_decide()
+    {
+        // A tool that says nothing sits at agent — the shallow end. For an economy that is the wrong direction for
+        // silence to fall in, so the two that spend are pinned here (2026-12-12, docs/07 §9).
+        var ledger = Ledger();
+        var source = new CoinToolSource(ledger, new CoinMarket(ledger, CoinCatalogue.Empty, null));
+        var tools = await source.ToolsAsync(new RoundContextRequest("s-1", Guid.NewGuid(), 1), default);
+        Assert.True(tools.Ok, tools.Error?.Message);
+
+        var offers = tools.Value!;
+        foreach (var name in new[] { CoinToolSource.Buy, CoinToolSource.Use })
+            Assert.Equal(AccessLevel.Operator,
+                offers.Single(offer => offer.Definition.Name == name).MinLevel);
+        foreach (var name in new[] { CoinToolSource.Wallet, CoinToolSource.Shop, CoinToolSource.Bag,
+                     CoinToolSource.Ledger })
+            Assert.Equal(AccessLevel.Agent,
+                offers.Single(offer => offer.Definition.Name == name).MinLevel);
+    }
+
+    [Fact]
     public async Task The_models_own_bill_tool_reads_the_same_lines()
     {
         var ledger = Ledger();
