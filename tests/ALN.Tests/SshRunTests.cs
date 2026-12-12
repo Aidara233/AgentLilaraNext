@@ -443,9 +443,9 @@ public sealed class SshRunTests : IDisposable
         Assert.DoesNotContain(offers.Value!, offer => offer.Tool.Name == SshTools.TunnelToolName);
 
         var on = Tools(new SshOptions { AllowTunnel = true });
-        var offered = await on.ToolsAsync(new RoundContextRequest(Session, Guid.NewGuid(), 1, Level: AccessLevel.Operator), default);
+        var offered = await on.ToolsAsync(new RoundContextRequest(Session, Guid.NewGuid(), 1, Level: AccessLevel.Full), default);
         var tunnel = Assert.Single(offered.Value!, offer => offer.Tool.Name == SshTools.TunnelToolName);
-        Assert.Equal(AccessLevel.Operator, tunnel.MinLevel);
+        Assert.Equal(AccessLevel.Full, tunnel.MinLevel);
 
         // At agent level it is not even in the list, so the model cannot spend a round discovering that.
         var shallow = await on.ToolsAsync(new RoundContextRequest(Session, Guid.NewGuid(), 1, Level: AccessLevel.Agent), default);
@@ -457,7 +457,7 @@ public sealed class SshRunTests : IDisposable
     {
         var tools = await Ready(new SshOptions { AllowTunnel = true });
         var opened = await tools.TunnelAsync(Session, """{"remoteHost":"127.0.0.1","remotePort":5432}""",
-            AccessLevel.Operator, default);
+            AccessLevel.Full, default);
 
         Assert.True(opened.Ok, opened.Error?.Message);
         Assert.Contains("127.0.0.1:", opened.Value!.Content, StringComparison.Ordinal);

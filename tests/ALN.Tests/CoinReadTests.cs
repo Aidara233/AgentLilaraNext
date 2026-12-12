@@ -145,9 +145,10 @@ public sealed class CoinReadTests
             Assert.False(read.Mutating);
             Assert.Equal(CoinActions.Read, read.Capability);
         }
-        // Writing is untouched: the same door it always was, one level deeper than anything a model reaches.
-        Assert.Equal(AccessLevel.Full, plane.Catalog.Single(action => action.Id == CoinActions.Credit).RequiredLevel);
-        Assert.Equal(AccessLevel.Full, plane.Catalog.Single(action => action.Id == CoinActions.Debit).RequiredLevel);
+        // 2026-12-12：写入口是**底层口**，抬到 framework —— 它能凭空给钱包加数或减数，数量任意、没有对价。
+        // 相对的，把硬币换进模拟盘的 `trading_deposit` 那种封装停在 agent：它的安全来自自己的换算与边界。
+        Assert.Equal(AccessLevel.Framework, plane.Catalog.Single(action => action.Id == CoinActions.Credit).RequiredLevel);
+        Assert.Equal(AccessLevel.Framework, plane.Catalog.Single(action => action.Id == CoinActions.Debit).RequiredLevel);
     }
 
     [Fact]

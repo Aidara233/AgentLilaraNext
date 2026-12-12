@@ -35,8 +35,10 @@ public sealed class CoinContextSource(CoinLedger ledger, CoinMarket market) : IF
 }
 
 /// <summary>
-/// The human side: a <c>coin</c> subtree. Looking is <see cref="AccessLevel.Agent"/>; buying, using and topping up
-/// are <see cref="AccessLevel.Full"/>, because spending Lilara's money and printing more of it are kernel-grade acts.
+/// The human side: a <c>coin</c> subtree. Looking and the daily gift are <see cref="AccessLevel.Agent"/>; buying and
+/// using a good are <see cref="AccessLevel.Operator"/> — an internal economy with a price in front of it, not a way to
+/// change a balance; topping up is <see cref="AccessLevel.Framework"/>, because minting coins is the primitive the rest
+/// is built on (2026-12-12, docs/07 §9).
 ///
 /// <c>//coin</c> on its own is a namespace, so it answers with what it has — and a shallower person only sees the
 /// sub-instructions he could actually run.
@@ -131,7 +133,7 @@ public static class CoinService
                 return Result<string>.Success(
                     $"背包 {state.Bag.Sum(s => s.Count)}/{market.Capacity}：\n" + string.Join('\n', lines));
             }),
-            new("coin.buy", "买一件（要 full）", AccessLevel.Full,
+            new("coin.buy", "买一件（要 operator）", AccessLevel.Operator,
                 Usage: "//coin buy <商品 id> [件数]",
                 Body: async (context, cancellationToken) =>
                 {
@@ -145,7 +147,7 @@ public static class CoinService
                     return Result<string>.Success(
                         (trade.Value.Text ?? "（脚本没有留下话）") + $"\n余额：{trade.Value.Balance} 枚");
                 }),
-            new("coin.use", "用一件（要 full）", AccessLevel.Full,
+            new("coin.use", "用一件（要 operator）", AccessLevel.Operator,
                 Usage: "//coin use <物品 id> [件数]",
                 Body: async (context, cancellationToken) =>
                 {
@@ -159,7 +161,7 @@ public static class CoinService
                     return Result<string>.Success(
                         (trade.Value.Text ?? "（脚本没有留下话）") + $"\n消耗了 {trade.Value.Used} 件，余额 {trade.Value.Balance} 枚");
                 }),
-            new("coin.topup", "充钱（要 full）", AccessLevel.Full, Usage: "//coin topup <数量>",
+            new("coin.topup", "充钱（要 framework）", AccessLevel.Framework, Usage: "//coin topup <数量>",
                 Body: async (context, cancellationToken) =>
                 {
                     if (context.Arguments.Count == 0 || !long.TryParse(context.Arguments[0], out var amount))

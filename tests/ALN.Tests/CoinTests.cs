@@ -214,12 +214,12 @@ public sealed class CoinTests
 
         Assert.True(CoinActions.Register(plane, Ledger()).Ok);
 
-        // The depth of a verb is what stops a model from crediting itself: "coin.control" is not in AccessLevels, so
-        // it answers Full — which is a depth only a hand-written card or a trusted script can have.
+        // The depth of a verb is what stops a model from crediting itself: `coin.control` sits at framework in the
+        // access table (2026-12-12) — the level nothing but built-in scripts and the host itself has.
         var credit = Assert.Single(plane.Registered, action => action.Id == CoinActions.Credit);
-        Assert.Equal(AccessLevel.Full, credit.RequiredLevel);
+        Assert.Equal(AccessLevel.Framework, credit.RequiredLevel);
         var debit = Assert.Single(plane.Registered, action => action.Id == CoinActions.Debit);
-        Assert.Equal(AccessLevel.Full, debit.RequiredLevel);
+        Assert.Equal(AccessLevel.Framework, debit.RequiredLevel);
     }
 
     // ---- a coin from a person (//coin toss) -----------------------------------------------------

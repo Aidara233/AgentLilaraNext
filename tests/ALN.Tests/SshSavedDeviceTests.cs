@@ -53,15 +53,16 @@ public sealed class SshSavedDeviceTests : IDisposable
         var refused = await tools.LoadAsync(Session, """{"device":"prod"}""", AccessLevel.Agent, default);
         Assert.False(refused.Ok);
         Assert.Equal(ErrorCode.Denied, refused.Error!.Code);
-        Assert.Contains("operator", refused.Error.Message, StringComparison.Ordinal);
+        // 2026-12-12：已保存的凭据抬到 full——它用的是宿主上存着的长期凭据，属于"操作现实世界"那一档。
+        Assert.Contains("full", refused.Error.Message, StringComparison.Ordinal);
     }
 
     [Fact]
-    public async Task An_operator_sees_all_three_verbs()
+    public async Task A_full_caller_sees_all_three_verbs()
     {
         var tools = Tools();
         var offers = await tools.ToolsAsync(
-            new RoundContextRequest(Session, Guid.NewGuid(), 1, Level: AccessLevel.Operator), default);
+            new RoundContextRequest(Session, Guid.NewGuid(), 1, Level: AccessLevel.Full), default);
 
         var names = offers.Value!.Select(offer => offer.Tool.Name).ToArray();
         Assert.Contains("ssh_save", names);
@@ -69,14 +70,14 @@ public sealed class SshSavedDeviceTests : IDisposable
         Assert.Contains("ssh_forget", names);
         Assert.All(offers.Value!.Where(offer => offer.Tool.Name.StartsWith("ssh_s", StringComparison.Ordinal)
                                                 || offer.Tool.Name is "ssh_load" or "ssh_forget"),
-            offer => Assert.Equal(AccessLevel.Operator, offer.MinLevel));
+            offer => Assert.Equal(AccessLevel.Full, offer.MinLevel));
     }
 
     [Fact]
     public async Task Saving_moves_the_key_to_the_persistent_store_and_writes_a_record_that_holds_no_key()
     {
         var tools = await Ready();
-        var saved = await tools.SaveAsync(Session, """{"device":"prod-web"}""", AccessLevel.Operator, default);
+        var saved = await tools.SaveAsync(Session, """{"device":"prod-web"}""", AccessLevel.Full, default);
 
         Assert.True(saved.Ok, saved.Error?.Message);
         Assert.True((await _savedKeys.ExistsAsync("saved-prod-web", default)).Value);
@@ -94,12 +95,12 @@ public sealed class SshSavedDeviceTests : IDisposable
     {
         var tools = await Ready(policy: """ "policy":{"mode":"any"} """);
 
-        var refused = await tools.SaveAsync(Session, "{}", AccessLevel.Operator, default);
+        var refused = await tools.SaveAsync(Session, "{}", AccessLevel.Full, default);
         Assert.False(refused.Ok);
         Assert.Equal(ErrorCode.Invalid, refused.Error!.Code);
 
         var withPolicy = await tools.SaveAsync(Session,
-            """{"policy":{"mode":"allowlist","commands":["systemctl status nginx"]}}""", AccessLevel.Operator, default);
+            """{"policy":{"mode":"allowlist","commands":["systemctl status nginx"]}}""", AccessLevel.Full, default);
         Assert.True(withPolicy.Ok, withPolicy.Error?.Message);
         Assert.Contains("allowlist", withPolicy.Value!.Content, StringComparison.Ordinal);
     }
@@ -108,11 +109,11 @@ public sealed class SshSavedDeviceTests : IDisposable
     public async Task A_saved_device_can_be_loaded_into_a_session_and_runs_under_its_own_policy()
     {
         var saver = await Ready(policy: """ "policy":{"mode":"allowlist","commands":["df"]} """);
-        Assert.True((await saver.SaveAsync(Session, """{"device":"prod"}""", AccessLevel.Operator, default)).Ok);
+        Assert.True((await saver.SaveAsync(Session, """{"device":"prod"}""", AccessLevel.Full, default)).Ok);
 
         // A *different* session, with nothing live, loads the stored device.
         var loader = new SshTools(_access, _live, null, null, SshOptions.Default, null, _state, _savedKeys);
-        var loaded = await loader.LoadAsync("session-b", """{"device":"prod"}""", AccessLevel.Operator, default);
+        var loaded = await loader.LoadAsync("session-b", """{"device":"prod"}""", AccessLevel.Full, default);
 
         Assert.True(loaded.Ok, loaded.Error?.Message);
         Assert.Equal("prod", loader.Find("session-b")!.Device);
@@ -131,7 +132,7 @@ public sealed class SshSavedDeviceTests : IDisposable
     public async Task Loading_a_device_nobody_saved_says_so()
     {
         var tools = Tools();
-        var missing = await tools.LoadAsync(Session, """{"device":"nope"}""", AccessLevel.Operator, default);
+        var missing = await tools.LoadAsync(Session, """{"device":"nope"}""", AccessLevel.Full, default);
 
         Assert.False(missing.Ok);
         Assert.Equal(ErrorCode.Invalid, missing.Error!.Code);
@@ -142,9 +143,9 @@ public sealed class SshSavedDeviceTests : IDisposable
     public async Task Forgetting_removes_both_the_record_and_the_key()
     {
         var tools = await Ready();
-        Assert.True((await tools.SaveAsync(Session, """{"device":"prod"}""", AccessLevel.Operator, default)).Ok);
+        Assert.True((await tools.SaveAsync(Session, """{"device":"prod"}""", AccessLevel.Full, default)).Ok);
 
-        var forgotten = await tools.ForgetAsync(Session, """{"device":"prod"}""", AccessLevel.Operator, default);
+        var forgotten = await tools.ForgetAsync(Session, """{"device":"prod"}""", AccessLevel.Full, default);
 
         Assert.True(forgotten.Ok, forgotten.Error?.Message);
         Assert.False(_state.Values.ContainsKey(("ssh.saved", "prod")));

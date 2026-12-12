@@ -152,12 +152,20 @@ public sealed class TradingTools(TradingDesk desk, TradingLedger ledger, Univers
         [
             // ActsExternally = false on every one of them: buying a stock is not saying something to a person, and a
             // round that only traded has not answered anybody (docs/08 §5.1).
+            //
+            // Looking is an agent's work; *moving the account* is operator's (2026-12-12, docs/07 §9): trading is an
+            // internal economy behind a whitelist and a cooldown, which is exactly the "not casual, not dangerous"
+            // middle — so an agent session reads prices and never places an order until somebody raises it.
             new SessionToolOffer(new StatusTool(this), StatusDefinition, ActsExternally: false),
             new SessionToolOffer(new MarketTool(this), MarketDefinition, ActsExternally: false),
-            new SessionToolOffer(new BuyTool(this, request.SessionId), BuyDefinition, ActsExternally: false),
-            new SessionToolOffer(new SellTool(this, request.SessionId), SellDefinition, ActsExternally: false),
-            new SessionToolOffer(new DepositTool(this, request.SessionId), DepositDefinition, ActsExternally: false),
-            new SessionToolOffer(new RedeemTool(this, request.SessionId), RedeemDefinition, ActsExternally: false),
+            new SessionToolOffer(new BuyTool(this, request.SessionId), BuyDefinition, ActsExternally: false,
+                MinLevel: AccessLevel.Operator),
+            new SessionToolOffer(new SellTool(this, request.SessionId), SellDefinition, ActsExternally: false,
+                MinLevel: AccessLevel.Operator),
+            new SessionToolOffer(new DepositTool(this, request.SessionId), DepositDefinition, ActsExternally: false,
+                MinLevel: AccessLevel.Operator),
+            new SessionToolOffer(new RedeemTool(this, request.SessionId), RedeemDefinition, ActsExternally: false,
+                MinLevel: AccessLevel.Operator),
             new SessionToolOffer(new BillTool(this), BillDefinition, ActsExternally: false),
             new SessionToolOffer(new AlertsTool(this, request.SessionId), AlertsDefinition, ActsExternally: false),
             new SessionToolOffer(new AlertCheckTool(this, request.SessionId), AlertCheckDefinition, ActsExternally: false)

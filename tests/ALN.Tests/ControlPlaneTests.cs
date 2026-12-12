@@ -240,7 +240,8 @@ public sealed class ControlPlaneTests : IDisposable
         Assert.Equal(AccessLevel.Framework, AccessLevels.Of(null));
         Assert.Equal(AccessLevel.Agent, AccessLevels.Of(Capabilities.ChannelsRead));
         Assert.Equal(AccessLevel.Agent, AccessLevels.Of(Capabilities.ModelsControl));
-        Assert.Equal(AccessLevel.Full, AccessLevels.Of("coin.control"));
+        // 2026-12-12：底层口在 framework（能凭空增减），封装仍在低层（有对价与边界）。
+        Assert.Equal(AccessLevel.Framework, AccessLevels.Of("coin.control"));
         Assert.Equal(AccessLevel.Operator, AccessLevels.Of("trading.manage"));
     }
 
@@ -281,7 +282,10 @@ public sealed class ControlPlaneTests : IDisposable
         Assert.True(framework.Allows("nothing.registered.this"));
         Assert.True(framework.Allows("coin.control"));
         Assert.False(full.Allows("nothing.registered.this"));
-        Assert.True(full.Allows("coin.control"));
+        // `coin.control` is the primitive (framework); `full` no longer reaches it, which is the whole point of the
+        // fourth level: minting coins is not something "one of us" may do.
+        Assert.False(full.Allows("coin.control"));
+        Assert.True(full.Allows("trading.manage"));
 
         // Host code acts at that level, so a port published for it keeps working across the change.
         Assert.Equal(AccessLevel.Framework, Actor.System.Level);

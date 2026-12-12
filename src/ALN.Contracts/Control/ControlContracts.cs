@@ -128,11 +128,15 @@ public static class AccessLevels
         // 两个闸门就会互相矛盾（docs/35 §4）。
         ["trading.read"] = AccessLevel.Agent,
         ["trading.manage"] = AccessLevel.Operator,
-        // 钱的写入口。写下来而不是留白：2026-12-12 起"没登记"不再是 Full 的同义词（未登记 = Framework，而且登记
-        // 时就会拒绝）。这两个族今天仍然是 full，行为一行没变；`coin.credit` 那种"凭空给钱包加数"的口子会在下一批
-        // 抬到 framework — 这一级存在的理由就是它。
-        ["coin.control"] = AccessLevel.Full,
-        ["rice.control"] = AccessLevel.Full,
+        // 钱的写入口：**底层口，framework**。它不是"改一个数字"那么具体，而是"凭空给钱包加数或减数"——数量任意、
+        // 没有对价、不来自任何已经存在的东西。这一类留在最深一级，正是第四级存在的理由（2026-12-12 决定）。
+        // 相对的，`trading_deposit` / `trading_redeem` 那种"1 枚 = 1000 美元、钱来自账户权益、留一行账"的换算是
+        // **封装**：它的等级按它自身的安全性定——operator（有白名单、有对价、有账），而不是跟着它内部用了哪个口
+        // 升上去。等级贴在"它自己是什么"上，不贴在"它用了谁"。
+        ["coin.control"] = AccessLevel.Framework,
+        // 饭的原始口同理：凭空补、凭空拿、凭空给免单。`rice.topup`（补饭）与 `rice.waive`（发免费额度）都在这一个
+        // 能力名下，所以它们跟着一起到 framework。
+        ["rice.control"] = AccessLevel.Framework,
         // 唯一没有跟着降的一格，也是唯一一格"不是改进程、而是决定以后谁的话算数"的：给人定级。
         // 升一个陌生人的等级，等于把指令系统交给他；而这件事没有"问自己人"的机制可以兜底——会话可以提别人，
         // 那就等于一条群消息能把一个人提拔成 operator。所以它留在人这边。

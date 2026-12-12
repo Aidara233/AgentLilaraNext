@@ -87,20 +87,22 @@ public sealed class SshTools(ISshAccess access, ISecretStore liveKeys, IAuditSin
         };
         // Offered only when this module allows tunnels at all and the caller is deep enough: a tool that can only be
         // refused buys a wasted round and teaches the model to distrust the list (docs/28).
-        if (Options.AllowTunnel && request.Level >= AccessLevel.Operator)
+        // 2026-12-12：隧道与"已保存的凭据"一起抬到 full — 它们操作的是**现实世界**（借用一台机器的可达面、把长期
+        // 凭据拿出来用），不是内部经济。现场初始化一台设备（当次凭据、不落盘）仍然是 agent 的事。
+        if (Options.AllowTunnel && request.Level >= AccessLevel.Full)
             offers.Add(new(new TunnelTool(this, request.SessionId, request.Level), TunnelDefinition,
-                MinLevel: AccessLevel.Operator));
+                MinLevel: AccessLevel.Full));
 
         // The saved channel is offered only to a caller deep enough to use it: agent-level sessions must not even see
         // that stored credentials exist, let alone their names.
-        if (savedStore is not null && savedKeys is not null && request.Level >= AccessLevel.Operator)
+        if (savedStore is not null && savedKeys is not null && request.Level >= AccessLevel.Full)
         {
             offers.Add(new(new SaveTool(this, request.SessionId, request.Level), SaveDefinition,
-                ActsExternally: false, MinLevel: AccessLevel.Operator));
+                ActsExternally: false, MinLevel: AccessLevel.Full));
             offers.Add(new(new LoadTool(this, request.SessionId, request.Level), LoadDefinition,
-                ActsExternally: false, MinLevel: AccessLevel.Operator));
+                ActsExternally: false, MinLevel: AccessLevel.Full));
             offers.Add(new(new ForgetTool(this, request.SessionId, request.Level), ForgetDefinition,
-                ActsExternally: false, MinLevel: AccessLevel.Operator));
+                ActsExternally: false, MinLevel: AccessLevel.Full));
         }
 
         return Result<IReadOnlyList<SessionToolOffer>>.Success(offers);
@@ -358,9 +360,9 @@ public sealed class SshTools(ISshAccess access, ISecretStore liveKeys, IAuditSin
     {
         var root = ToolArguments.Parse(argumentsJson);
         if (root is null) return ToolArguments.BadJson("ssh_save");
-        if (level < AccessLevel.Operator)
+        if (level < AccessLevel.Full)
             return Result<SessionToolResult>.Failure(new(ErrorCode.Denied,
-                "ssh_save 需要 operator 等级：把一台机器变成这台宿主上长期存在的凭据，是人的决定。"));
+                "ssh_save 需要 full 等级：把一台机器变成这台宿主上长期存在的凭据，是人的决定。"));
         if (savedStore is null || savedKeys is null)
             return Result<SessionToolResult>.Failure(new(ErrorCode.Invalid, "这个宿主没有配置长期存储，不能保存设备。"));
 
@@ -427,9 +429,9 @@ public sealed class SshTools(ISshAccess access, ISecretStore liveKeys, IAuditSin
     {
         var root = ToolArguments.Parse(argumentsJson);
         if (root is null) return ToolArguments.BadJson("ssh_load");
-        if (level < AccessLevel.Operator)
+        if (level < AccessLevel.Full)
             return Result<SessionToolResult>.Failure(new(ErrorCode.Denied,
-                "ssh_load 需要 operator 等级：它用的是宿主上已经存着的凭据。"));
+                "ssh_load 需要 full 等级：它用的是宿主上已经存着的凭据。"));
         if (savedStore is null || savedKeys is null)
             return Result<SessionToolResult>.Failure(new(ErrorCode.Invalid, "这个宿主没有配置长期存储。"));
 
@@ -489,9 +491,9 @@ public sealed class SshTools(ISshAccess access, ISecretStore liveKeys, IAuditSin
     {
         var root = ToolArguments.Parse(argumentsJson);
         if (root is null) return ToolArguments.BadJson("ssh_forget");
-        if (level < AccessLevel.Operator)
+        if (level < AccessLevel.Full)
             return Result<SessionToolResult>.Failure(new(ErrorCode.Denied,
-                "ssh_forget 需要 operator 等级：删掉的是宿主上存着的凭据。"));
+                "ssh_forget 需要 full 等级：删掉的是宿主上存着的凭据。"));
         if (savedStore is null || savedKeys is null)
             return Result<SessionToolResult>.Failure(new(ErrorCode.Invalid, "这个宿主没有配置长期存储。"));
 
@@ -854,9 +856,9 @@ public sealed class SshTools(ISshAccess access, ISecretStore liveKeys, IAuditSin
     {
         var root = ToolArguments.Parse(argumentsJson);
         if (root is null) return ToolArguments.BadJson(TunnelToolName);
-        if (level < AccessLevel.Operator)
+        if (level < AccessLevel.Full)
             return Result<SessionToolResult>.Failure(new(ErrorCode.Denied,
-                "ssh_tunnel 需要 operator 等级：转发会把一台机器的可达面借给这台宿主。"));
+                "ssh_tunnel 需要 full 等级：转发会把一台机器的可达面借给这台宿主。"));
 
         var live = Find(sessionId);
         if (live is null) return NoDevice();
