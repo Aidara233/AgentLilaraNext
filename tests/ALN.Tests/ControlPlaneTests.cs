@@ -28,11 +28,17 @@ public sealed class ControlPlaneTests : IDisposable
     public ControlPlaneTests()
     {
         _plane = new ControlPlane(new CollectingAudit(_audit), _signals);
-        Assert.True(_plane.Register(new("demo.read", "Read demo state.", "demo.read", false),
+        // `demo.read` / `demo.write` are nobody's capability: they are registered here and in this file only, and they
+        // state their level because a verb that says neither a known capability nor a MinLevel is refused (see
+        // A_verb_that_says_nothing_about_its_depth_is_refused_at_registration).
+        Assert.True(_plane.Register(new("demo.read", "Read demo state.", "demo.read", false,
+                MinLevel: AccessLevel.Agent),
             (_, _) => ValueTask.FromResult(Result<JsonElement>.Success(JsonSerializer.SerializeToElement(new { ok = 1 })))).Ok);
-        Assert.True(_plane.Register(new("demo.write", "Mutate demo state.", "demo.write", true),
+        Assert.True(_plane.Register(new("demo.write", "Mutate demo state.", "demo.write", true,
+                MinLevel: AccessLevel.Agent),
             (_, _) => ValueTask.FromResult(Result<JsonElement>.Success(JsonSerializer.SerializeToElement(new { ok = 1 })))).Ok);
-        Assert.True(_plane.Register(new("demo.explode", "Throws.", "demo.read", false),
+        Assert.True(_plane.Register(new("demo.explode", "Throws.", "demo.read", false,
+                MinLevel: AccessLevel.Agent),
             (_, _) => throw new InvalidOperationException("boom")).Ok);
     }
 
@@ -93,7 +99,7 @@ public sealed class ControlPlaneTests : IDisposable
         var plane = new ControlPlane(new CollectingAudit(_audit), _signals);
         Assert.True(plane.Register(new("demo.patch", "Patch a thing.", "demo.write", true,
             ParamsJson: """{"type":"object","properties":{"id":{"type":"string"},"key":{"type":"string"}},"required":["id"]}""",
-            Subject: "id"),
+            Subject: "id", MinLevel: AccessLevel.Agent),
             (_, _) => ValueTask.FromResult(Result<JsonElement>.Success(JsonSerializer.SerializeToElement(new { ok = 1 })))).Ok);
 
         var ok = await plane.InvokeAsync(User("demo.write"), "demo.patch",
@@ -108,7 +114,8 @@ public sealed class ControlPlaneTests : IDisposable
         // An action that does not say which argument is the subject gets no subject, rather than a guess from the
         // first field that happens to be a string.
         _audit.Clear();
-        Assert.True(plane.Register(new("demo.opaque", "No subject.", "demo.write", true),
+        Assert.True(plane.Register(new("demo.opaque", "No subject.", "demo.write", true,
+                MinLevel: AccessLevel.Agent),
             (_, _) => ValueTask.FromResult(Result<JsonElement>.Failure(new(ErrorCode.Invalid, "nope")))).Ok);
         Assert.False((await plane.InvokeAsync(User("demo.write"), "demo.opaque",
             JsonSerializer.SerializeToElement(new { id = "thing-2" }), default)).Ok);
@@ -119,8 +126,10 @@ public sealed class ControlPlaneTests : IDisposable
     public void Wildcards_grant_a_group_but_not_everything()
     {
         // Deep on purpose: this test is about the shape of a grant, so the level must not be the reason for a "no".
+        // Framework, because `demo.*` names a capability the table does not know — and an unknown capability sits at
+        // that level, which is the point worth keeping in view while reading this one.
         static Actor Deep(string id, params string[] capabilities) =>
-            new(id, ActorKind.User, capabilities, AccessLevel.Full);
+            new(id, ActorKind.User, capabilities, AccessLevel.Framework);
 
         Assert.True(Deep("ops", "demo.*").Allows("demo.read"));
         Assert.False(Deep("ops", "demo.*").Allows("system.read"));
@@ -223,12 +232,60 @@ public sealed class ControlPlaneTests : IDisposable
     }
 
     [Fact]
-    public void An_interface_nobody_registered_counts_as_the_deepest_there_is()
+    public void An_interface_nobody_registered_counts_as_the_framework_itself()
     {
-        Assert.Equal(AccessLevel.Full, AccessLevels.Of("nothing.registered.this"));
-        Assert.Equal(AccessLevel.Full, AccessLevels.Of(null));
+        // Still the deepest answer, so "nobody registered it" can never be read as "the model may". What changed is
+        // that now no verb gets there by silence: registration refuses it (the next test).
+        Assert.Equal(AccessLevel.Framework, AccessLevels.Of("nothing.registered.this"));
+        Assert.Equal(AccessLevel.Framework, AccessLevels.Of(null));
         Assert.Equal(AccessLevel.Agent, AccessLevels.Of(Capabilities.ChannelsRead));
         Assert.Equal(AccessLevel.Agent, AccessLevels.Of(Capabilities.ModelsControl));
+        Assert.Equal(AccessLevel.Full, AccessLevels.Of("coin.control"));
+        Assert.Equal(AccessLevel.Operator, AccessLevels.Of("trading.manage"));
+    }
+
+    [Fact]
+    public void A_verb_that_says_nothing_about_its_depth_is_refused_at_registration()
+    {
+        // 2026-12-12: `coin.credit` and four rice verbs were the deepest things in the process because nobody had written
+        // their level down. That is no longer a way to get a level — a descriptor must name a capability the table knows,
+        // or state its own depth.
+        var plane = new ControlPlane(new CollectingAudit(_audit), _signals);
+        var refused = plane.Register(new("demo.silent", "Says nothing about its depth.", "demo.nothing", true),
+            (_, _) => ValueTask.FromResult(Result<JsonElement>.Success(JsonSerializer.SerializeToElement(new { ok = 1 }))));
+
+        Assert.False(refused.Ok);
+        Assert.Equal(ErrorCode.Invalid, refused.Error!.Code);
+        Assert.Contains("not in the access table", refused.Error.Message, StringComparison.Ordinal);
+        Assert.Contains("MinLevel", refused.Error.Message, StringComparison.Ordinal);
+
+        // Saying one of the two things is enough, and both doors are open: a known family…
+        Assert.True(plane.Register(new("demo.family", "Knows its family.", Capabilities.SystemRead, false),
+            (_, _) => ValueTask.FromResult(Result<JsonElement>.Success(JsonSerializer.SerializeToElement(new { ok = 1 }))))
+            .Ok);
+        // …or a depth of its own.
+        Assert.True(plane.Register(new("demo.own", "States its own.", "demo.nothing", false,
+                MinLevel: AccessLevel.Operator),
+            (_, _) => ValueTask.FromResult(Result<JsonElement>.Success(JsonSerializer.SerializeToElement(new { ok = 1 }))))
+            .Ok);
+    }
+
+    [Fact]
+    public void The_framework_level_is_the_one_that_reaches_everything()
+    {
+        // The fourth level is not a bigger "full": it is the answer to "may anything at all reach this". A behaviour
+        // that host code can do and no verb can is now a hole rather than a privilege.
+        var framework = new Actor("framework", ActorKind.System, [Actor.Any], AccessLevel.Framework);
+        var full = new Actor("someone", ActorKind.User, [Actor.Any], AccessLevel.Full);
+
+        Assert.True(framework.Allows("nothing.registered.this"));
+        Assert.True(framework.Allows("coin.control"));
+        Assert.False(full.Allows("nothing.registered.this"));
+        Assert.True(full.Allows("coin.control"));
+
+        // Host code acts at that level, so a port published for it keeps working across the change.
+        Assert.Equal(AccessLevel.Framework, Actor.System.Level);
+        Assert.True(Actor.System.Allows("nothing.registered.this"));
     }
 
     [Fact]

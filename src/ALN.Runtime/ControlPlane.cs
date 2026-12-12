@@ -88,6 +88,15 @@ public sealed class ControlPlane(IAuditSink audit, ISignalLog signalLog) : ICont
 
     private Result Add(ActionDescriptor descriptor, Entry entry)
     {
+        // A verb that does not say how deep it is cannot be registered any more. Silence used to mean "full" — which is
+        // how `coin.credit` and four rice verbs came to be the deepest thing in the process without anybody writing that
+        // down. The depth is now either the family's (a capability in the table) or the verb's (MinLevel), and a module
+        // that states neither is refused at start instead of inheriting a level nobody chose.
+        if (descriptor.MinLevel is null && !AccessLevels.Known.Contains(descriptor.Capability))
+            return Result.Failure(new(ErrorCode.Invalid,
+                $"'{descriptor.Id}' names capability '{descriptor.Capability}', which is not in the access table, "
+                + "and states no MinLevel: a verb has to say how deep it is. Register that capability in AccessLevels, "
+                + "or give the descriptor a MinLevel."));
         lock (_gate)
         {
             if (!_actions.TryAdd(descriptor.Id, entry))
@@ -112,7 +121,12 @@ public sealed class ControlPlane(IAuditSink audit, ISignalLog signalLog) : ICont
         // Read before the call: a handler that fails may still have changed something, and the thing it was asked to
         // change is the half of the story that survives.
         var subject = SubjectOf(entry.Descriptor, arguments);
-        if (!actor.Allows(entry.Descriptor.Capability) || actor.Level < entry.Descriptor.RequiredLevel)
+        // One gate, answered by the descriptor: is this your kind of work (the grant), and are you deep enough (the
+        // verb's own required level — `MinLevel` when it says one, the family's level otherwise). It used to also ask
+        // <see cref="AccessLevels.Of"/> through <see cref="Actor.Allows"/>, which made the family's depth a second,
+        // contradicting answer: a verb that stated a shallower level than its unregistered family was registered fine
+        // and then refused at call time.
+        if (!actor.IsGranted(entry.Descriptor.Capability) || actor.Level < entry.Descriptor.RequiredLevel)
         {
             // Two refusals that read differently, because a caller can act on exactly one of them: "not your kind of
             // work" is a wiring mistake or a role that has not been granted yet, while "not your depth" is a job for

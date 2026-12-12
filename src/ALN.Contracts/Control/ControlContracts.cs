@@ -21,8 +21,28 @@ public enum AccessLevel
     /// <summary>A person driving this process on purpose — the API, the web UI, a console session.</summary>
     Operator = 1,
 
-    /// <summary>Inside the process: host code, built-in modules, and scripts a person vouched for by hand.</summary>
-    Full = 2
+    /// <summary>
+    /// Inside the process, and the level a person reaches by being trusted with this deployment: host modules, scripts
+    /// somebody vouched for by hand, and the verbs that change the shape of the process. It is <b>not</b> the top any
+    /// more: money and the handing out of authority sit above it, because those are the two things a level must not be
+    /// able to buy for itself.
+    /// </summary>
+    Full = 2,
+
+    /// <summary>
+    /// The framework itself — built-in scripts, and host code acting on its own behalf.
+    ///
+    /// <b>This level exists to be the whole surface, not a secret.</b> Everything this host can do is supposed to be
+    /// reachable through the one interface (the control plane) with a declared depth, so "what can the framework do"
+    /// is answered by <see cref="IControlPlane.Catalog"/> rather than by reading source for the back door. Nothing is
+    /// hidden from this level: the verbs that no other level may run are exactly the ones it runs alone, and they say
+    /// so in their descriptions. A behaviour that can only happen inside the process and never through a verb is a
+    /// hole in that sentence, not a privilege of this level.
+    ///
+    /// It is not a person's level: a card can only be raised to it by editing the card on disk, and no verb hands it
+    /// out (the delegation invariant refuses to give away more than the caller has, and nobody has this).
+    /// </summary>
+    Framework = 3
 }
 
 /// <summary>
@@ -108,6 +128,11 @@ public static class AccessLevels
         // 两个闸门就会互相矛盾（docs/35 §4）。
         ["trading.read"] = AccessLevel.Agent,
         ["trading.manage"] = AccessLevel.Operator,
+        // 钱的写入口。写下来而不是留白：2026-12-12 起"没登记"不再是 Full 的同义词（未登记 = Framework，而且登记
+        // 时就会拒绝）。这两个族今天仍然是 full，行为一行没变；`coin.credit` 那种"凭空给钱包加数"的口子会在下一批
+        // 抬到 framework — 这一级存在的理由就是它。
+        ["coin.control"] = AccessLevel.Full,
+        ["rice.control"] = AccessLevel.Full,
         // 唯一没有跟着降的一格，也是唯一一格"不是改进程、而是决定以后谁的话算数"的：给人定级。
         // 升一个陌生人的等级，等于把指令系统交给他；而这件事没有"问自己人"的机制可以兜底——会话可以提别人，
         // 那就等于一条群消息能把一个人提拔成 operator。所以它留在人这边。
@@ -137,9 +162,15 @@ public static class AccessLevels
         ["channel.route"] = AccessLevel.Agent
     };
 
-    /// <summary>The level an interface sits at. Unregistered is <see cref="AccessLevel.Full"/>, never Agent.</summary>
+    /// <summary>
+    /// The level an interface sits at. Unregistered is <see cref="AccessLevel.Framework"/>, never Agent — and an
+    /// <b>unregistered capability can no longer be registered at all</b> (<see cref="IControlPlane.Register"/> refuses
+    /// a descriptor that neither names a capability in this table nor states its own <see cref="ActionDescriptor.MinLevel"/>).
+    /// The default stays the deepest because it is still the answer to a question asked without a verb — but silence
+    /// stopping at registration time is what turns "somebody forgot" into a build error instead of a privilege.
+    /// </summary>
     public static AccessLevel Of(string? capability) =>
-        capability is not null && Table.TryGetValue(capability, out var level) ? level : AccessLevel.Full;
+        capability is not null && Table.TryGetValue(capability, out var level) ? level : AccessLevel.Framework;
 
     /// <summary>Every interface this table knows, so a test can prove no constant was forgotten.</summary>
     public static IReadOnlyCollection<string> Known => Table.Keys;
@@ -157,7 +188,7 @@ public sealed record Actor(string Id, ActorKind Kind, IReadOnlyList<string> Capa
 {
     public const string Any = "*";
 
-    public static Actor System { get; } = new("system", ActorKind.System, [Any], AccessLevel.Full);
+    public static Actor System { get; } = new("system", ActorKind.System, [Any], AccessLevel.Framework);
 
     /// <summary>
     /// Whether this actor was granted the capability at all — the first half of the question, and the one that
