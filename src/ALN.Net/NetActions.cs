@@ -120,7 +120,9 @@ public static class NetActions
                     + "'secret' set to *** keeps the stored credential. Applied to the running process first, then "
                     + "written to net/targets.json — so a file that cannot be written leaves a change that works now "
                     + "and not after a restart, which the answer says out loud. Keeping somebody else's credential and "
-                    + "moving its destination is a person's change: bring your own 'secret' and it is yours to move.",
+                    + "moving its destination is a person's change: bring your own 'secret' and it is yours to move. "
+                    + "'secretScheme' says how that credential is presented (bearer by default, apikey for key-based "
+                    + "APIs); it never changes where the call goes.",
                 Capabilities.NetControl, true,
                 ParamsJson: """
                 {"type":"object","properties":{
@@ -136,7 +138,8 @@ public static class NetActions
                   "maxConcurrent":{"type":"integer","minimum":1,"maximum":64},
                   "allowPrivate":{"type":"boolean","description":"Whether this target may resolve to loopback or a private address. Default false."},
                   "followRedirects":{"type":"boolean","description":"Default false. A redirect leaves the address this target names."},
-                  "secret":{"type":"string","description":"A credential to send as Authorization: Bearer. *** keeps the stored one; an empty string removes it."}},
+                  "secret":{"type":"string","description":"A credential to send, presented the way 'secretScheme' says. *** keeps the stored one; an empty string removes it."},
+                  "secretScheme":{"type":"string","enum":["bearer","apikey"],"description":"How the stored credential is sent: bearer = Authorization: Bearer (default), apikey = Authorization: apikey, which is what Twelve Data and other key-based APIs expect. Needs 'secret'; clearing the secret means going back to bearer."}},
                  "required":["name"],"additionalProperties":false}
                 """, Subject: "name"),
             (actor, arguments, ct) => SetAsync(actor, arguments, net, editing, secrets, targetFilePath, ct));
@@ -279,6 +282,23 @@ public static class NetActions
             }
         }
 
+        // How that credential goes on the wire. The same closed set the file accepts, refused for the same two reasons
+        // — with one addition the verb needs and the file does not: an answer that a later restart would reject is not
+        // a change this surface is allowed to make. So a target that ends up with no credential cannot also carry a
+        // scheme, and the message says which of the two things to drop.
+        var scheme = existing?.SecretScheme ?? NetSecretScheme.Bearer;
+        if (arguments.TryGetProperty("secretScheme", out var schemeElement) && schemeElement.ValueKind != JsonValueKind.Null)
+        {
+            if (schemeElement.ValueKind != JsonValueKind.String ||
+                !NetSecretSchemes.TryParse(schemeElement.GetString(), out scheme))
+                return Result<JsonElement>.Failure(new(ErrorCode.Invalid,
+                    $"secretScheme must be one of {string.Join(", ", NetSecretSchemes.WireNames)}."));
+        }
+        if (secret is null && scheme != NetSecretScheme.Bearer)
+            return Result<JsonElement>.Failure(new(ErrorCode.Invalid,
+                $"'{name}' would end up with no credential, so secretScheme '{NetSecretSchemes.WireName(scheme)}' "
+                + $"would describe nothing. Supply a 'secret', or set \"secretScheme\": \"{NetSecretSchemes.BearerWireName}\".", null, false));
+
         // 密钥留在原处、目的地却换了——这不属于"这个进程能去哪儿"（按用户 2026-11-16 的裁定，那一层随它去），
         // 属于"用了不持有的钥匙"。放行的只有两种：这次调用自己带来了明文（钥匙于是归它），或者调用者本来就是个
         // 人（operator 及以上）。`"secret": ""` 永远放行——那是在**放下**钥匙，不是在用它。
@@ -294,7 +314,7 @@ public static class NetActions
                     + "allowed (\"secret\": \"\").", null, false));
         }
 
-        var replaced = editing.Replace(new NetTarget(name, baseUri, policy, secret), allowCreate: create);
+        var replaced = editing.Replace(new NetTarget(name, baseUri, policy, secret, scheme), allowCreate: create);
         if (!replaced.Ok) return Result<JsonElement>.Failure(replaced.Error!);
 
         var persisted = Persist(net, targetFilePath);
@@ -346,6 +366,9 @@ public static class NetActions
         // The name, never the value: a credential that can be read through the surface it authenticates is one that
         // ends up in a screenshot of the settings page.
         secret = target.SecretRef is null ? null : Masked,
+        // And which shape that credential is sent in — a target whose key is rejected for being presented the wrong
+        // way is otherwise indistinguishable from one whose key is wrong.
+        secretScheme = NetSecretSchemes.WireName(target.SecretScheme),
     };
 
     private static bool Text(JsonElement arguments, string name, out string value)

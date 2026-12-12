@@ -355,6 +355,9 @@ public sealed class HttpNetAccess : INetAccess, INetTargetEditing, IAdHocNetAcce
     /// Injects the target's credential, if it has one. The secret is read into a string for exactly as long as it takes
     /// to set the header — the same unavoidable exposure SSH has when it hands a key to its client, and the reason
     /// nothing else in this file ever sees it: not the audit, not the signal, not the response.
+    ///
+    /// What shape the header takes is the target's decision (<see cref="NetTarget.SecretScheme"/>), and it is the only
+    /// thing that decision changes: the destination was settled long before this point.
     /// </summary>
     private async ValueTask<bool> TryAuthorize(HttpRequestMessage message, NetTarget target, CancellationToken cancellationToken)
     {
@@ -367,7 +370,8 @@ public sealed class HttpNetAccess : INetAccess, INetTargetEditing, IAdHocNetAcce
             using var reader = new StreamReader(stream, Encoding.UTF8);
             var secret = (await reader.ReadToEndAsync(cancellationToken)).Trim();
             if (secret.Length == 0) return false;
-            message.Headers.TryAddWithoutValidation("Authorization", "Bearer " + secret);
+            message.Headers.TryAddWithoutValidation("Authorization",
+                NetSecretSchemes.AuthorizationValue(target.SecretScheme, secret));
         }
         return true;
     }

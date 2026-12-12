@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using ALN.Contracts;
 
 namespace ALN.Net;
@@ -105,11 +106,17 @@ public static class NetTargetFile
                     maxConcurrent = t.Policy.MaxConcurrent,
                     allowPrivate = t.Policy.AllowPrivate,
                     secret = t.SecretRef,
+                    // Written only when it is not the default: a file that gained a line for every target the moment
+                    // this field existed would be a diff nobody asked for, and `bearer` is what the file already meant.
+                    secretScheme = t.SecretScheme == NetSecretScheme.Bearer
+                        ? null
+                        : NetSecretSchemes.WireName(t.SecretScheme),
                 }).ToArray(),
             };
             var json = JsonSerializer.SerializeToUtf8Bytes(body, new JsonSerializerOptions(JsonSerializerDefaults.Web)
             {
                 WriteIndented = true,
+                DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
             });
             var temp = path + ".tmp";
             File.WriteAllBytes(temp, json);
@@ -241,6 +248,26 @@ public static class NetTargetFile
             secret = secretElement.GetString()!.Trim();
         }
 
+        // How the credential is sent. Refused when it has nothing to describe: the entry would then hold a field that
+        // says something about a credential this target does not have, and the next reader would have to guess whether
+        // that means "bearer" or "somebody meant to add a key and never did".
+        var scheme = NetSecretScheme.Bearer;
+        if (element.TryGetProperty("secretScheme", out var schemeElement) && schemeElement.ValueKind != JsonValueKind.Null)
+        {
+            if (schemeElement.ValueKind != JsonValueKind.String ||
+                !NetSecretSchemes.TryParse(schemeElement.GetString(), out scheme))
+            {
+                problem = $"\"secretScheme\" must be one of {string.Join(", ", NetSecretSchemes.WireNames)}";
+                return null;
+            }
+            if (secret is null)
+            {
+                problem = $"\"secretScheme\" says how a credential is sent, but this target has no \"secret\" "
+                    + $"({string.Join(", ", NetSecretSchemes.WireNames)} only mean something beside a secret)";
+                return null;
+            }
+        }
+
         policy = policy with
         {
             MaxResponseBytes = maxBytes,
@@ -251,7 +278,7 @@ public static class NetTargetFile
             MaxRedirects = redirects,
             AllowPrivate = allowPrivate,
         };
-        return new NetTarget(name, baseUri, policy, secret);
+        return new NetTarget(name, baseUri, policy, secret, scheme);
     }
 
     private static bool TryStrings(JsonElement element, out IReadOnlyList<string> values, out string? problem)

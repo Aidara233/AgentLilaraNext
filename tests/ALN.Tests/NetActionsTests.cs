@@ -123,6 +123,116 @@ public sealed class NetActionsTests : IDisposable
         Assert.Equal(9, net.Describe("api")!.Policy.TimeoutSeconds);
     }
 
+    /// <summary>
+    /// How a credential is presented is part of the target, so it has to survive the same three places everything else
+    /// does: the running process, the file a restart reads, and the answer a caller is given.
+    /// </summary>
+    [Fact]
+    public async Task An_apikey_scheme_survives_the_file_the_restart_and_the_answer()
+    {
+        var (plane, net, _, file) = Build();
+
+        var written = await plane.InvokeAsync(Operator, NetActions.Set, Json("""
+        {"name":"td","create":true,"base":"https://api.twelvedata.com","secret":"tok-abcdef","secretScheme":"apikey"}
+        """), default);
+        Assert.True(written.Ok, written.Error?.Detail);
+        Assert.Equal(NetSecretScheme.ApiKey, net.Describe("td")!.SecretScheme);
+
+        var got = await plane.InvokeAsync(Operator, NetActions.Get, Json("""{"name":"td"}"""), default);
+        Assert.True(got.Ok, got.Error?.Detail);
+        Assert.Equal("apikey", got.Value.GetProperty("secretScheme").GetString());
+        // Still no way to read the credential itself out of an answer.
+        Assert.Equal("***", got.Value.GetProperty("secret").GetString());
+
+        // …and after a restart, which is the file.
+        var onDisk = NetTargetFile.Read(file);
+        Assert.Empty(onDisk.Issues);
+        Assert.Equal(NetSecretScheme.ApiKey, onDisk.Targets[0].SecretScheme);
+        Assert.Contains("\"secretScheme\": \"apikey\"", await File.ReadAllTextAsync(file), StringComparison.Ordinal);
+
+        // Going back to the default drops the line rather than writing a second spelling of "bearer" into the file:
+        // a target somebody configured before this field existed must not grow a line for it.
+        var back = await plane.InvokeAsync(Operator, NetActions.Set, Json("""
+        {"name":"td","secret":"***","secretScheme":"bearer"}
+        """), default);
+        Assert.True(back.Ok, back.Error?.Detail);
+        Assert.Equal(NetSecretScheme.Bearer, net.Describe("td")!.SecretScheme);
+        Assert.DoesNotContain("secretScheme", await File.ReadAllTextAsync(file), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_scheme_that_is_not_one_of_them_is_refused_and_nothing_is_created()
+    {
+        var (plane, net, _, _) = Build();
+
+        // Closed set on purpose: "write any header you like" is the generic HTTP client this surface is not.
+        var refused = await plane.InvokeAsync(Operator, NetActions.Set, Json("""
+        {"name":"td","create":true,"base":"https://api.twelvedata.com","secret":"k","secretScheme":"basic"}
+        """), default);
+
+        Assert.Equal(ErrorCode.Invalid, refused.Error!.Code);
+        Assert.Contains("bearer", refused.Error.Message, StringComparison.Ordinal);
+        Assert.Contains("apikey", refused.Error.Message, StringComparison.Ordinal);
+        Assert.Empty(net.Targets);
+    }
+
+    [Fact]
+    public async Task A_scheme_with_no_credential_beside_it_describes_nothing()
+    {
+        var (plane, net, _, _) = Build();
+
+        var created = await plane.InvokeAsync(Operator, NetActions.Set, Json("""
+        {"name":"td","create":true,"base":"https://api.twelvedata.com","secretScheme":"apikey"}
+        """), default);
+        Assert.Equal(ErrorCode.Invalid, created.Error!.Code);
+        Assert.Empty(net.Targets);
+
+        Assert.True((await plane.InvokeAsync(Operator, NetActions.Set, Json("""
+        {"name":"td","create":true,"base":"https://api.twelvedata.com","secret":"k","secretScheme":"apikey"}
+        """), default)).Ok);
+
+        // Dropping the credential while keeping the scheme would leave an entry the next restart refuses; the answer
+        // says which of the two things to drop instead of writing one.
+        var cleared = await plane.InvokeAsync(Operator, NetActions.Set, Json("""{"name":"td","secret":""}"""), default);
+        Assert.Equal(ErrorCode.Invalid, cleared.Error!.Code);
+        Assert.Equal("td", net.Describe("td")!.SecretRef);
+
+        var clearedBoth = await plane.InvokeAsync(Operator, NetActions.Set, Json("""
+        {"name":"td","secret":"","secretScheme":"bearer"}
+        """), default);
+        Assert.True(clearedBoth.Ok, clearedBoth.Error?.Detail);
+        Assert.Null(net.Describe("td")!.SecretRef);
+    }
+
+    [Fact]
+    public async Task A_hand_written_entry_with_a_scheme_but_no_secret_is_dropped_with_a_reason()
+    {
+        // The file is the other door into the same shape, and it answers the same way: a field describing a credential
+        // this entry does not have is not quietly reinterpreted as "bearer".
+        Directory.CreateDirectory(_root);
+        var file = Path.Combine(_root, "net", "targets.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+        await File.WriteAllTextAsync(file, """
+        {
+          "targets": [
+            { "name": "no-key", "base": "https://a.example.com", "secretScheme": "apikey" },
+            { "name": "bad-scheme", "base": "https://b.example.com", "secret": "k", "secretScheme": "basic" },
+            { "name": "fine", "base": "https://c.example.com", "secret": "k", "secretScheme": "APIKEY" }
+          ]
+        }
+        """);
+
+        var loaded = NetTargetFile.Read(file);
+
+        Assert.Single(loaded.Targets);
+        Assert.Equal("fine", loaded.Targets[0].Name);
+        // Case is not a decision somebody meant to make.
+        Assert.Equal(NetSecretScheme.ApiKey, loaded.Targets[0].SecretScheme);
+        Assert.Equal(2, loaded.Issues.Count);
+        Assert.Contains("secretScheme", loaded.Issues[0].Problem, StringComparison.Ordinal);
+        Assert.Contains("secretScheme", loaded.Issues[1].Problem, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task Removing_a_target_leaves_the_credential_where_it_was()
     {

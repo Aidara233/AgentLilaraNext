@@ -20,9 +20,74 @@ namespace ALN.Contracts;
 /// Nothing in this contract returns it, and no response echoes it: a caller that has the target's name still cannot
 /// read the key that target uses.
 /// </param>
-public sealed record NetTarget(string Name, Uri Base, NetPolicy Policy, string? SecretRef = null)
+/// <param name="SecretScheme">
+/// How that credential is presented — see <see cref="NetSecretScheme"/>. It changes nothing about where the call goes:
+/// the scheme is a shape of the header, not a second destination.
+/// </param>
+public sealed record NetTarget(string Name, Uri Base, NetPolicy Policy, string? SecretRef = null,
+    NetSecretScheme SecretScheme = NetSecretScheme.Bearer)
 {
     public override string ToString() => Name;
+}
+
+/// <summary>
+/// How a stored credential is presented on the wire.
+///
+/// This exists because <see cref="NetTarget.SecretRef"/> used to have exactly one answer — <c>Authorization: Bearer</c>
+/// — and a whole family of key-based APIs does not take that: Twelve Data, and many of its neighbours, read
+/// <c>Authorization: apikey &lt;key&gt;</c>. Without a second shape the only way to reach them was to put the key in the
+/// query string, which is where this surface refuses to send credentials (the path is what the audit line keeps).
+///
+/// A closed set, not a free-form header: "write any header you like" is the generic HTTP client this file is not.
+/// A third value is one row here plus one case at the injection point, and it is added when somebody actually needs it.
+/// </summary>
+public enum NetSecretScheme
+{
+    /// <summary><c>Authorization: Bearer &lt;secret&gt;</c> — the default, and what the port did before this choice
+    /// existed, so every target somebody wrote earlier keeps working unchanged.</summary>
+    Bearer = 0,
+
+    /// <summary><c>Authorization: apikey &lt;secret&gt;</c> — a key presented as the authorization scheme itself.</summary>
+    ApiKey,
+}
+
+/// <summary>
+/// The two spellings of <see cref="NetSecretScheme"/>: one for a file and an answer (<c>bearer</c>, <c>apikey</c>),
+/// one for the header. Kept in the contracts because three places have to agree — the file parser, the verb that edits
+/// it, and the port that sends it — and a second copy of this rule is how one of them quietly starts lying.
+/// </summary>
+public static class NetSecretSchemes
+{
+    public const string BearerWireName = "bearer";
+    public const string ApiKeyWireName = "apikey";
+
+    /// <summary>The values a person may write in <c>secretScheme</c>, in the order an answer lists them.</summary>
+    public static IReadOnlyList<string> WireNames { get; } = [BearerWireName, ApiKeyWireName];
+
+    public static string WireName(NetSecretScheme scheme) =>
+        scheme == NetSecretScheme.ApiKey ? ApiKeyWireName : BearerWireName;
+
+    /// <summary>
+    /// Case-insensitive on purpose: an enumerated value read by a person is not a place to be strict about capital
+    /// letters, and the difference between <c>Bearer</c> and <c>bearer</c> is not a decision anybody meant to make.
+    /// </summary>
+    public static bool TryParse(string? text, out NetSecretScheme scheme)
+    {
+        scheme = NetSecretScheme.Bearer;
+        var trimmed = text?.Trim();
+        if (string.IsNullOrEmpty(trimmed)) return false;
+        if (string.Equals(trimmed, BearerWireName, StringComparison.OrdinalIgnoreCase)) return true;
+        if (!string.Equals(trimmed, ApiKeyWireName, StringComparison.OrdinalIgnoreCase)) return false;
+        scheme = NetSecretScheme.ApiKey;
+        return true;
+    }
+
+    /// <summary>
+    /// The header value one secret becomes. <c>Bearer</c> keeps its capital letter: the scheme name is
+    /// case-insensitive by RFC 7235, but a header that changes case for no reason is a change somebody has to debug.
+    /// </summary>
+    public static string AuthorizationValue(NetSecretScheme scheme, string secret) =>
+        (scheme == NetSecretScheme.ApiKey ? ApiKeyWireName : "Bearer") + " " + secret;
 }
 
 /// <summary>

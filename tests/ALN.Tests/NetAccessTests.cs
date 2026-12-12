@@ -428,6 +428,73 @@ public sealed class NetAccessTests
         Assert.Contains("Authorization", result.Error!.Message, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// docs/29 §11 said the credential path had never been tested. This is that test: the header is read off the
+    /// server rather than inferred from the code that wrote it, so "the secret is injected" stops being a claim.
+    /// </summary>
+    [Fact]
+    public async Task A_credential_goes_out_as_bearer_unless_the_target_says_otherwise()
+    {
+        await using var server = new TinyServer();
+        await using var net = new HttpNetAccess([Target(server, secret: "key")], secrets: new FixedSecrets("key", "tok-abcdef"));
+
+        var sent = await net.SendAsync(new NetRequest("test", "GET", "/auth"), default);
+
+        Assert.True(sent.Ok, sent.Error?.Detail);
+        Assert.Equal("Bearer tok-abcdef", sent.Value!.Text);
+    }
+
+    [Fact]
+    public async Task A_target_that_names_apikey_sends_the_credential_that_way()
+    {
+        // Twelve Data and its neighbours read "Authorization: apikey <key>". Before NetSecretScheme there was no way to
+        // say so, and the only alternative was the key in the query string — the one place this surface refuses it.
+        await using var server = new TinyServer();
+        var target = new NetTarget("test", new Uri(server.Base),
+            new NetPolicy { AllowPrivate = true, TimeoutSeconds = 5 }, "key", NetSecretScheme.ApiKey);
+        await using var net = new HttpNetAccess([target], secrets: new FixedSecrets("key", "tok-abcdef"));
+
+        var sent = await net.SendAsync(new NetRequest("test", "GET", "/auth"), default);
+
+        Assert.True(sent.Ok, sent.Error?.Detail);
+        Assert.Equal("apikey tok-abcdef", sent.Value!.Text);
+    }
+
+    [Fact]
+    public async Task A_target_whose_credential_is_not_in_the_store_is_refused_rather_than_sent_naked()
+    {
+        await using var server = new TinyServer();
+        // The store knows "other"; the target names "key". A missing credential is a refusal, not an unauthenticated
+        // request that the far side will answer with 401 and no explanation of whose fault it was.
+        await using var net = new HttpNetAccess([Target(server, secret: "key")], secrets: new FixedSecrets("other", "x"));
+
+        var sent = await net.SendAsync(new NetRequest("test", "GET", "/auth"), default);
+
+        Assert.False(sent.Ok);
+        Assert.Equal(nameof(NetErrorKind.NotAllowed), sent.Error!.Detail!.Split(':')[0]);
+        Assert.Contains("credential", sent.Error.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A store with one name in it and nothing writable: enough to see what a target does with a credential.</summary>
+    private sealed class FixedSecrets(string name, string value) : ISecretStore
+    {
+        private readonly byte[] _value = Encoding.UTF8.GetBytes(value);
+
+        public ValueTask<Result> PutAsync(string secretName, ReadOnlyMemory<byte> secret,
+            CancellationToken cancellationToken) =>
+            ValueTask.FromResult(Result.Failure(new(ErrorCode.Denied, "This store is read-only in a test.")));
+
+        public ValueTask<Result<SecretContent>> OpenAsync(string secretName, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(Result<SecretContent>.Success(new SecretContent(
+                secretName == name ? new MemoryStream(_value, writable: false) : null)));
+
+        public ValueTask<Result<bool>> ExistsAsync(string secretName, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(Result<bool>.Success(secretName == name));
+
+        public ValueTask<Result> DeleteAsync(string secretName, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(Result.Failure(new(ErrorCode.Denied, "This store is read-only in a test.")));
+    }
+
     private sealed class RecordingAudit : IAuditSink
     {
         public List<AuditRecord> Records { get; } = [];
@@ -487,7 +554,7 @@ public sealed class NetAccessTests
                     var stream = client.GetStream();
                     var head = await ReadHeadAsync(stream);
                     if (head is null) return;
-                    var (_, rawTarget) = head.Value;
+                    var (_, rawTarget, rawHead) = head.Value;
                     var query = rawTarget.Contains('?') ? rawTarget[(rawTarget.IndexOf('?') + 1)..] : "";
                     var path = rawTarget.Split('?')[0];
 
@@ -509,6 +576,9 @@ public sealed class NetAccessTests
                         "/ok" => "hello",
                         "/big" => new string('x', 4096),
                         "/echo" => query,
+                        // What the port decided to put in the credential header, verbatim. A target's secretScheme is
+                        // only a claim until a server has read the bytes it produced.
+                        "/auth" => HeaderLine(rawHead, "Authorization") ?? "",
                         _ => "other",
                     };
                     await WriteAsync(stream, 200, "text/plain; charset=utf-8", body);
@@ -520,7 +590,18 @@ public sealed class NetAccessTests
             }
         }
 
-        private static async Task<(string Method, string Target)?> ReadHeadAsync(NetworkStream stream)
+        private static string? HeaderLine(string head, string name)
+        {
+            foreach (var line in head.Split("\r\n"))
+            {
+                var colon = line.IndexOf(':');
+                if (colon > 0 && string.Equals(line[..colon].Trim(), name, StringComparison.OrdinalIgnoreCase))
+                    return line[(colon + 1)..].Trim();
+            }
+            return null;
+        }
+
+        private static async Task<(string Method, string Target, string Raw)?> ReadHeadAsync(NetworkStream stream)
         {
             var buffer = new List<byte>(1024);
             var one = new byte[1];
@@ -535,7 +616,7 @@ public sealed class NetAccessTests
             var head = Encoding.ASCII.GetString(buffer.ToArray());
             var firstLine = head.Split("\r\n")[0];
             var parts = firstLine.Split(' ');
-            return parts.Length >= 2 ? (parts[0], parts[1]) : null;
+            return parts.Length >= 2 ? (parts[0], parts[1], head) : null;
         }
 
         private static async Task WriteAsync(NetworkStream stream, int status, string contentType, string body,
