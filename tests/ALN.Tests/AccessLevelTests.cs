@@ -71,6 +71,36 @@ public sealed class AccessLevelTests
     }
 
     [Fact]
+    public void The_four_levels_are_a_matrix_the_document_and_the_code_both_read()
+    {
+        // The whole point of four levels is that the depth is a judgement about *what an interface is*, so the matrix
+        // should read as four sentences rather than as four numbers. Frozen here so a future edit has to argue with it.
+        Assert.Equal(AccessLevel.Agent, AccessLevels.Of(Capabilities.SystemRead));        // 只读
+        Assert.Equal(AccessLevel.Agent, AccessLevels.Of("session.run"));                  // 基础：驱动一个会话
+        Assert.Equal(AccessLevel.Operator, AccessLevels.Of("trading.manage"));            // 内部经济：定名单
+        Assert.Equal(AccessLevel.Operator, AccessLevels.Of(Capabilities.IdentityControl)); // 定级也是人的判断
+        // `net.request` / `net.control` 留在 agent：它的目标不是这台机器本身，破坏面也窄（`net/targets.json` 挡着）。
+        Assert.Equal(AccessLevel.Agent, AccessLevels.Of(Capabilities.NetRequest));
+        // **`full` 不是一个族的深度，而是动词自己的申明**：表里没有一条 Full（除非有人的判断落在 operator），
+        // 因为"操作现实世界"是逐条动词说的——SSH 的存量三件与隧道、图手术、换代码包都用 `MinLevel`。
+        Assert.Equal(AccessLevel.Full,
+            new ActionDescriptor("demo.full", "Full.", Capabilities.ModulesRead, true, MinLevel: AccessLevel.Full)
+                .RequiredLevel);
+        Assert.Equal(AccessLevel.Framework, AccessLevels.Of("coin.control"));              // 底层口：凭空加减
+        Assert.Equal(AccessLevel.Framework, AccessLevels.Of("rice.control"));
+
+        // Every level has a name a refusal can say, and the numbering is append-only: old files say "full" and must
+        // still mean 2, so nothing may be renumbered to make room.
+        Assert.Equal([AccessLevel.Agent, AccessLevel.Operator, AccessLevel.Full, AccessLevel.Framework],
+            Enum.GetValues<AccessLevel>());
+        Assert.Equal("L0 agent", AccessLevels.Describe(AccessLevel.Agent));
+        Assert.Equal("L3 framework", AccessLevels.Describe(AccessLevel.Framework));
+
+        // The primitives being a *model's* decision at any level — identity, not depth — is pinned end to end in
+        // CoinTests.A_model_is_never_allowed_to_move_money_whatever_its_level, because it needs a registered verb.
+    }
+
+    [Fact]
     public void Only_a_session_verb_declares_a_level_it_hands_out()
     {
         // AssignsLevel is the one declared way to hand a level to something else, and the control plane refuses anything
