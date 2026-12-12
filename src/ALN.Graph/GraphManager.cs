@@ -44,7 +44,7 @@ public sealed partial class GraphManager : IGraphRuntime, IModule
         "coin.control", "rice.control",
         // 2026-11-12：定级表里唯一还留在 operator 的一格，所以它也是这个名单上唯一还高于 agent 的名字——于是
         // 加载期那条"脚本只能声明它所在目录够得着的能力"仍然是活的，不是一条已经没人能触发的死代码。
-        // 一个 agent 目录（draft / live）里的脚本声明它 → 加载期拒绝；只有人写进 scripts/trusted 的脚本能声
+        // 一个 agent 目录（draft / live）里的脚本声明它 → 加载期拒绝；只有人写进 scripts/full 的脚本能声
         // 明并使用它。模型写不出 trusted 目录里的文件（docs/25 §2），所以这不是一条给模型的路。
         Capabilities.IdentityControl
     };
@@ -650,7 +650,7 @@ public sealed partial class GraphManager : IGraphRuntime, IModule
         if (tooDeep is not null)
             return $"Capability '{tooDeep}' needs {AccessLevels.Describe(AccessLevels.Of(tooDeep))}, and this script is "
                    + $"{AccessLevels.Describe(package.Level)}: a script reaches what the folder it came from reaches "
-                   + "(scripts/trusted is a person vouching for it; draft and live are the model's own).";
+                   + "(scripts/full is a person vouching for it; draft and live are the model's own).";
         if (m.Mount is not (MountMode.Default or MountMode.Manual)) return $"Unknown mount mode: {m.Mount}.";
         if (string.IsNullOrWhiteSpace(package.Source) || package.Source.Length > 256_000) return "Empty or oversized source.";
         // A draft is written by whoever may write the draft folder, so it may not take a type over by itself: what a
@@ -2355,14 +2355,23 @@ public sealed class JsonScriptCatalog(string programRoot, string dataRoot) : IGr
         {
             var roots = new[]
             {
-                (Path.Combine(programRoot, "resources", "scripts", "builtin"), TrustDomain.Builtin, AccessLevel.Full, (string?)"bundled"),
-                // A person wrote these, or vouched for them by moving them here. That is the whole of the decision.
-                (Path.Combine(dataRoot, "scripts", "trusted"), TrustDomain.Trusted, AccessLevel.Full, (string?)"user"),
+                // 目录即等级（2026-12-12 硬切）：一个人把脚本放进哪个文件夹，就是他把这个脚本信到多深。以前只有
+                // "trusted / draft / live / restricted" 四个按**来历**分的目录，于是"多深"这件事只写在代码里；
+                // 现在它写在数据根的布局里，人搬一次文件夹就是改一次授权。
+                (Path.Combine(programRoot, "resources", "scripts", "builtin"), TrustDomain.Builtin,
+                    AccessLevel.Framework, (string?)"bundled"),
+                // 人担保过的脚本：full。它们能碰进程的形状，但碰不到钱和授权。
+                (Path.Combine(dataRoot, "scripts", "full"), TrustDomain.Trusted, AccessLevel.Full, (string?)"user"),
+                // operator：人写的、够到"不该随便用但不算危险"那一层（买东西、炒股、定白名单）。
+                (Path.Combine(dataRoot, "scripts", "operator"), TrustDomain.Trusted, AccessLevel.Operator, (string?)"user"),
+                // agent：人写的、只碰只读与基础功能的脚本。
+                (Path.Combine(dataRoot, "scripts", "agent"), TrustDomain.Trusted, AccessLevel.Agent, (string?)"user"),
+                // restricted 是**域**不是等级（沙箱化的文件面）；等级按它实际的用法对齐到 agent。
+                (Path.Combine(dataRoot, "scripts", "restricted"), TrustDomain.Restricted, AccessLevel.Agent, (string?)"user"),
                 // Written by the model and in effect: the mount moved it here, which is why being in this folder and
                 // being mounted are the same fact. Still the model's script, so still the model's level.
                 (Path.Combine(dataRoot, "scripts", "live"), TrustDomain.Trusted, AccessLevel.Agent, (string?)"live"),
-                (Path.Combine(dataRoot, "scripts", "draft"), TrustDomain.Trusted, AccessLevel.Agent, (string?)"draft"),
-                (Path.Combine(dataRoot, "scripts", "restricted"), TrustDomain.Restricted, AccessLevel.Full, (string?)"user")
+                (Path.Combine(dataRoot, "scripts", "draft"), TrustDomain.Trusted, AccessLevel.Agent, (string?)"draft")
             };
             foreach (var (root, expectedDomain, level, origin) in roots)
                 await LoadRootAsync(root, expectedDomain, level, origin, packages, seen, issues, cancellationToken).ConfigureAwait(false);
@@ -2443,7 +2452,7 @@ public sealed class JsonScriptCatalog(string programRoot, string dataRoot) : IGr
                 {
                     // The first file wins and the second is reported — never a merge, never a pick with no explanation.
                     //
-                    // One exception, and it is the whole reason seeding exists: the operator's copy in scripts/trusted
+                    // One exception, and it is the whole reason seeding exists: the operator's copy in scripts/full
                     // replaces the shipped one. Without it, the first start after seeding would find every shipped
                     // script twice — "copy it out so it can be edited" would break the host it serves. Only an operator
                     // copy may win; a draft or a plugin does not displace what is already there.

@@ -17,7 +17,7 @@ public sealed record ScriptSeedReport(
 }
 
 /// <summary>
-/// Puts a copy of each shipped script into <c>&lt;dataRoot&gt;/scripts/trusted</c>, once, and never touches it
+/// Puts a copy of each shipped script into <c>&lt;dataRoot&gt;/scripts/full</c>, once, and never touches it
 /// again (C-03, the same rule <see cref="ModuleManifestStore.WriteIfMissingAsync"/> follows for module files).
 ///
 /// Why copy at all, rather than keep reading the folder next to the binary. A script is behaviour a person edits,
@@ -37,7 +37,7 @@ public sealed class ScriptSeed(string programRoot, string dataRoot)
     private static readonly JsonSerializerOptions WriteOptions = new() { WriteIndented = true };
 
     public string BundledRoot => Path.Combine(programRoot, "resources", "scripts", "builtin");
-    public string TrustedRoot => Path.Combine(dataRoot, "scripts", "trusted");
+    public string TrustedRoot => Path.Combine(dataRoot, "scripts", "full");
 
     /// <summary>Where a script is written before anyone decides it may run (docs/25). A scope, not a catalogue root...</summary>
     public string DraftRoot => Path.Combine(dataRoot, "scripts", "draft");
@@ -132,16 +132,18 @@ public sealed class ScriptSeed(string programRoot, string dataRoot)
     再要一次显式的 `scripts_mount` 让它生效。
 
     **挂载之后它会从这个目录移到 `scripts/live/`**——目录本身就记录了它是否在生效。卸载掉最后一个挂载点，
-    它会移回 `scripts/draft/`。`scripts/trusted/` 是系统/用户放的脚本，不在这条移动线上。
+    它会移回 `scripts/draft/`。人写的脚本在按等级分的目录里（`scripts/agent` / `operator` / `full`），不在这条移动线上。
 
     ## 你的脚本是「模型级」的
 
-    脚本能碰多深的接口，**由它住在哪个目录决定，不由 manifest 决定**（manifest 是你能写的文件，所以不能当证据）：
-    `draft/` 和 `live/` 是模型级（agent），`trusted/` 和 `builtin/` 是受信级（full）。所以：
+    脚本能碰多深的接口，**由它住在哪个目录决定，不由 manifest 决定**（manifest 是你能写的文件，所以不能当证据）。
+    目录现在就是等级：`draft/` 和 `live/` 是 agent，`scripts/agent` 也是 agent，`scripts/operator` 是 operator，
+    `scripts/full` 是 full，`scripts/builtin`（随程序发布）是 framework。所以：
 
     - manifest 的 `capabilities` 里写一个超出你这个等级的（比如 `models.control`），这个脚本**会被拒绝加载**，原因会写在
       `scripts_reload` 的回答里；
-    - 想让它拿到更深的能力，人把它挪进 `scripts/trusted/` 再 reload —— 那是人替它背书，不是你能自己做的；
+    - 想让它拿到更深的能力，人把它挪进更深的目录（`scripts/operator` / `scripts/full`）再 reload —— 那是人替它背书，
+      不是你能自己做的；**framework 那一层不放人的脚本**，它是给随包发布的内建脚本和宿主自己留的；
     - 你的脚本也不能把比自己深的脚本挂到事件上。
 
     ## 除了 ctx，还能问动作表

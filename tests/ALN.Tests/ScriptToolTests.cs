@@ -259,7 +259,7 @@ public sealed class ScriptToolTests : IDisposable
         // The live check found this one: the loader read `call` and `tool` out of the JSON and then built the manifest
         // without them, so every callable script quietly loaded as an ordinary one. Nothing failed — which is exactly why
         // the test walks the file path rather than a hand-built package.
-        var directory = Path.Combine(_root, "scripts", "trusted", "tools.fromfile");
+        var directory = Path.Combine(_root, "scripts", "full", "tools.fromfile");
         Directory.CreateDirectory(directory);
         await File.WriteAllTextAsync(Path.Combine(directory, "manifest.json"), """
             {

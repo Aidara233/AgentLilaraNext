@@ -472,7 +472,7 @@ foreach (var dropped in await DroppedModules.LoadAsync(modulePackages, Path.Comb
 var seed = new ScriptSeed(AppContext.BaseDirectory, data.Root);
 var seededScripts = await seed.CopyMissingAsync(CancellationToken.None);
 if (seededScripts.AddedAnything)
-    restore.Note("scripts", $"copied to scripts/trusted: {string.Join(", ", seededScripts.Copied)}");
+    restore.Note("scripts", $"copied to scripts/full: {string.Join(", ", seededScripts.Copied)}");
 foreach (var (seedId, seedReason) in seededScripts.Failed)
     restore.Note("scripts", $"could not copy {seedId}: {seedReason}");
 if (await seed.EnsureDraftGuideAsync(CancellationToken.None))

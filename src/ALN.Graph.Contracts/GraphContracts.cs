@@ -56,7 +56,7 @@ public sealed record ScriptPackage(ScriptManifest Manifest, string Source, strin
     /// <summary>
     /// What this script is trusted with, decided by where it lives rather than by what its manifest says: the manifest
     /// is a file the model can write, so a level read out of it would be a level the model grants itself. A script in
-    /// <c>scripts/draft</c> is the model's; one in <c>scripts/trusted</c> is a person's, vouched for by hand.
+    /// <c>scripts/draft</c> is the model's; one in <c>scripts/full</c> is a person's, vouched for by hand.
     ///
     /// The loader always sets this. The default is <see cref="AccessLevel.Full"/> because a package built in code is
     /// code, and the folders are the only place the question has a second answer.

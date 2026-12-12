@@ -34,7 +34,7 @@ public sealed class ScriptSeedTests : IDisposable
 
     private string ProgramRoot => Path.Combine(_root, "program");
     private string DataRoot => Path.Combine(_root, "data");
-    private string TrustedCopy(string id) => Path.Combine(DataRoot, "scripts", "trusted", id);
+    private string TrustedCopy(string id) => Path.Combine(DataRoot, "scripts", "full", id);
 
     private void Ship(string id, string manifest, string body)
     {
@@ -121,8 +121,8 @@ public sealed class ScriptSeedTests : IDisposable
     {
         // Nothing was seeded: both copies are the operator's own, and two answers to one name is the ambiguity
         // the catalogue exists to refuse rather than resolve.
-        WriteUserScript(Path.Combine(DataRoot, "scripts", "trusted", "a", "chat"), "chat", "a();");
-        WriteUserScript(Path.Combine(DataRoot, "scripts", "trusted", "b", "chat"), "chat", "b();");
+        WriteUserScript(Path.Combine(DataRoot, "scripts", "full", "a", "chat"), "chat", "a();");
+        WriteUserScript(Path.Combine(DataRoot, "scripts", "full", "b", "chat"), "chat", "b();");
 
         var catalog = new JsonScriptCatalog(ProgramRoot, DataRoot);
         var catalogue = await catalog.LoadAsync(default);

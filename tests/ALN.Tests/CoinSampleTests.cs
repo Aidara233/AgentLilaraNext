@@ -63,7 +63,7 @@ public sealed class CoinSampleTests
         {
             var programRoot = Path.Combine(root, "program");
             var dataRoot = Path.Combine(root, "data");
-            var trusted = Path.Combine(dataRoot, "scripts", "trusted");
+            var trusted = Path.Combine(dataRoot, "scripts", "full");
             Directory.CreateDirectory(programRoot);
             Copy(Path.Combine(Samples(), "scripts"), trusted);
 
@@ -80,7 +80,7 @@ public sealed class CoinSampleTests
             // would look fine and every purchase would fail.
             Assert.Null(box.Tool);
             Assert.Equal("box", box.Manifest.Call);
-            // scripts/trusted is a person's folder, so the package is Full — that is what lets its script credit the
+            // scripts/full is a person's folder, so the package is Full — that is what lets its script credit the
             // purse through coin.credit.
             Assert.Equal(AccessLevel.Full, box.Level);
             // Every sample script must resolve, not just the box: a manifest the loader drops is a product that sells

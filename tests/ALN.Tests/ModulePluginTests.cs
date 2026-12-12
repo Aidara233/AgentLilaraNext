@@ -126,7 +126,7 @@ public sealed class ModulePluginTests : IDisposable
     [Fact]
     public async Task A_script_tree_is_read_from_disk_every_time_so_an_edit_needs_no_restart_to_be_seen()
     {
-        var folder = Path.Combine(_root, "scripts", "trusted", "chat");
+        var folder = Path.Combine(_root, "scripts", "full", "chat");
         Directory.CreateDirectory(folder);
         await File.WriteAllTextAsync(Path.Combine(folder, "manifest.json"), """
         {
@@ -179,7 +179,7 @@ public sealed class ModulePluginTests : IDisposable
     {
         WriteSamplePluginFolder();
         // A hand-written script with the same id as the one the plugin ships.
-        var trusted = Path.Combine(_root, "scripts", "trusted", "mine");
+        var trusted = Path.Combine(_root, "scripts", "full", "mine");
         Directory.CreateDirectory(trusted);
         foreach (var file in Directory.GetFiles(Path.Combine(_root, "plugins", "sample.environment", "scripts", "sample.clock")))
             File.Copy(file, Path.Combine(trusted, Path.GetFileName(file)));

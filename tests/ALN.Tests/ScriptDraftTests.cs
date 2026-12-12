@@ -37,7 +37,7 @@ public sealed class ScriptDraftTests : IDisposable
         Assert.True(File.Exists(Path.Combine(DataRoot, "scripts", "draft", "say-hello", "manifest.json")));
 
         // The same content one directory over: refused, because that folder is not a scope this caller was given.
-        var live = await access.WriteAsync("scripts/trusted", "say-hello/manifest.json", ScriptSeed.ExampleManifest, default);
+        var live = await access.WriteAsync("scripts/full", "say-hello/manifest.json", ScriptSeed.ExampleManifest, default);
         Assert.False(live.Ok);
         Assert.Equal(ErrorCode.Denied, live.Error!.Code);
 

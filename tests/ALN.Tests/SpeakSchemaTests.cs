@@ -26,8 +26,8 @@ public sealed class SpeakSchemaTests
     public static TheoryData<string, string> SpeakScripts() => new()
     {
         // The private/single-conversation policy, and the group policy: these two are what a real deployment runs.
-        { "samples/scripts/trusted/channel.chat/main.js", "有话说" },
-        { "samples/scripts/trusted/group.mention-only/main.js", "@429615832 有话说" },
+        { "samples/scripts/full/channel.chat/main.js", "有话说" },
+        { "samples/scripts/full/group.mention-only/main.js", "@429615832 有话说" },
         // The builtin probe's /session command: the only speak tool nobody can edit, so it drifts silently.
         { "src/ALN.Host/resources/scripts/builtin/model.smoke/main.js", "/session 有话说" }
     };

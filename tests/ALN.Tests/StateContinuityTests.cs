@@ -436,7 +436,7 @@ public sealed class StateContinuityTests : IDisposable
     /// <summary>Reads a shipped sample from disk, so a sample that stops being a valid script fails a test.</summary>
     private static ScriptPackage SamplePackage(string id)
     {
-        var directory = Path.Combine(RepositoryRoot(), "samples", "scripts", "trusted", id);
+        var directory = Path.Combine(RepositoryRoot(), "samples", "scripts", "full", id);
         var manifest = JsonSerializer.Deserialize<ScriptFileManifest>(
             File.ReadAllText(Path.Combine(directory, "manifest.json")),
                         new JsonSerializerOptions
