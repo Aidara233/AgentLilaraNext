@@ -147,6 +147,12 @@ public static class RiceActions
     public const string Unwaive = "rice.unwaive";
     public const string Control = "rice.control";
 
+    /// <summary>
+    /// 结算那一半：商店脚本在模型已经付过钱之后补饭、发免单。和 <see cref="Control"/> 用同一个账本，但它是
+    /// **封装**——补多少由价格定，不是凭空决定——所以它停在 full（2026-12-14，docs/07 §9）。
+    /// </summary>
+    public const string Settle = "rice.settle";
+
     private const string ParamsJson = """
         {"type":"object","properties":{
           "bites":{"type":"integer","description":"多少口，必须大于 0"},
@@ -175,7 +181,7 @@ public static class RiceActions
         ArgumentNullException.ThrowIfNull(plane);
 
         var add = plane.Register(
-            new ActionDescriptor(Add, "往米缸里补饭（商店脚本走这里；模型任何等级都不能调）", Control, Mutating: true,
+            new ActionDescriptor(Add, "往米缸里补饭（商店脚本走这里；模型任何等级都不能调）", Settle, Mutating: true,
                 ParamsJson: ParamsJson, Subject: "bites",
                 // 同硬币：补饭是"谁把饭端过来"的身份问题，不是深度问题。模型补自己的饭就是给自己开伙。
                 Only: [ActorKind.User, ActorKind.Script, ActorKind.System]),
@@ -210,7 +216,7 @@ public static class RiceActions
         if (!take.Ok) return take;
 
         var waive = plane.Register(
-            new ActionDescriptor(Waive, "让接下来 N 轮不扣米缸：今日免单，或者一笔临时白饭", Control, Mutating: true,
+            new ActionDescriptor(Waive, "让接下来 N 轮不扣米缸：今日免单，或者一笔临时白饭", Settle, Mutating: true,
                 ParamsJson: WaiveParamsJson, Subject: "bites",
                 // 免单是凭空给出"免费额度"，同样是身份问题：发白饭的是人或者商店，不是吃饭的那一方。
                 Only: [ActorKind.User, ActorKind.Script, ActorKind.System]),

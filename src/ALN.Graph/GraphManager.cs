@@ -37,11 +37,11 @@ public sealed partial class GraphManager : IGraphRuntime, IModule
         // The raw door, reachable from a script that declares it: ctx.actions.call('http.request', …). No allowlist
         // stands in front of it, so the audit line is the only record — which is why the name is this explicit.
         Capabilities.NetRequest,
-        // The purse and the larder (docs/33, docs/34). Neither name is in AccessLevels, so both answer Full — a
-        // settlement script may move money and rice exactly when it could already do anything else. They are listed
-        // here because a capability a script cannot name is a capability no script can use: the shelf script that
-        // buys rice was rejected for declaring rice.control, and the only symptom was an empty shop.
-        "coin.control", "rice.control",
+        // The purse and the larder (docs/33, docs/34). `coin.control` / `rice.control` are framework now; `rice.settle`
+        // is the shop's half of the same books and stays full, because what it adds is already priced. They are listed
+        // here because a capability a script cannot name is a capability no script can use: the shelf script that buys
+        // rice was rejected for declaring rice.control once already, and the only symptom was an empty shop.
+        "coin.control", "rice.control", "rice.settle",
         // 2026-11-12：定级表里唯一还留在 operator 的一格，所以它也是这个名单上唯一还高于 agent 的名字——于是
         // 加载期那条"脚本只能声明它所在目录够得着的能力"仍然是活的，不是一条已经没人能触发的死代码。
         // 一个 agent 目录（draft / live）里的脚本声明它 → 加载期拒绝；只有人写进 scripts/full 的脚本能声

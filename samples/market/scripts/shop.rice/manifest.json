@@ -5,7 +5,7 @@
   "mount": "manual",
   "events": ["channel.message.accepted"],
   "entryPoint": "main",
-  "capabilities": ["rice.control"],
+  "capabilities": ["rice.settle"],
   "trustDomain": "trusted",
   "call": "buy",
   "tool": {

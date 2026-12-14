@@ -137,6 +137,11 @@ public static class AccessLevels
         // 饭的原始口同理：凭空补、凭空拿、凭空给免单。`rice.topup`（补饭）与 `rice.waive`（发免费额度）都在这一个
         // 能力名下，所以它们跟着一起到 framework。
         ["rice.control"] = AccessLevel.Framework,
+        // 结算：**商店脚本付账之后的那一半**。它和 `rice.control` 用的是同一个口，但性质不同——补多少、免费多少已经
+        // 由价格决定，脚本只能照单执行，而且这碗饭是模型先付过钱的。所以它按自己是"封装"停在 full。
+        // 这就是 2026-12-14 那次事故的修法：`shop.rice*` 三份脚本声明 `rice.control`，而它们住在 `scripts/full`，
+        // 抬到 framework 之后整族被拒（症状是工具列表里商店没了、reload 答复里 600 多行 rejected）。
+        ["rice.settle"] = AccessLevel.Full,
         // 唯一没有跟着降的一格，也是唯一一格"不是改进程、而是决定以后谁的话算数"的：给人定级。
         // 升一个陌生人的等级，等于把指令系统交给他；而这件事没有"问自己人"的机制可以兜底——会话可以提别人，
         // 那就等于一条群消息能把一个人提拔成 operator。所以它留在人这边。
