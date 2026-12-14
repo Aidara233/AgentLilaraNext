@@ -16,38 +16,6 @@ public sealed partial class GraphManager : IGraphRuntime, IModule
     public const string GraphManagerId = ModuleNames.GraphManager;
     public ModuleId Id { get; } = new(GraphManagerId);
 
-    private static readonly HashSet<string> AllowedCapabilities = new(StringComparer.Ordinal)
-    {
-        // The script's own ctx, then the action table it may ask about. Both are needed: a list that only knows the ctx
-        // could not say "you may read the graph", and a script that cannot name what it reaches cannot be checked.
-        ScriptCapabilities.SelfAdapterSend, ScriptCapabilities.SelfAdapterPoll, ScriptCapabilities.ChannelAccept,
-        ScriptCapabilities.ChannelRoute, ScriptCapabilities.ChannelReply, ScriptCapabilities.ModelComplete,
-        ScriptCapabilities.SessionRun, ScriptCapabilities.SessionActivate, ScriptCapabilities.SessionOpen,
-        ScriptCapabilities.SessionMessage,
-        Capabilities.SystemRead, Capabilities.AdaptersRead, Capabilities.AdaptersControl, Capabilities.ChannelsRead,
-        Capabilities.ChannelsControl, Capabilities.MessagesWrite, Capabilities.GraphRead, Capabilities.GraphControl,
-        Capabilities.ModulesRead, Capabilities.ModulesControl, Capabilities.ParamsRead, Capabilities.ParamsWrite,
-        Capabilities.ModelsRead, Capabilities.ModelsControl, Capabilities.SignalsRead, Capabilities.SessionsRead,
-        Capabilities.SessionsControl, Capabilities.ArchiveRead, Capabilities.ArchiveControl, Capabilities.PromptsRead,
-        Capabilities.PromptsWrite,
-        // A script reaches the network only by declaring this and then calling the net.fetch action. The names it may
-        // ask for are the host's allowlist, not its own — a narrower, per-script list is a manifest change that has
-        // not been made yet (docs/29 §7).
-        Capabilities.NetRead,
-        // The raw door, reachable from a script that declares it: ctx.actions.call('http.request', …). No allowlist
-        // stands in front of it, so the audit line is the only record — which is why the name is this explicit.
-        Capabilities.NetRequest,
-        // The purse and the larder (docs/33, docs/34). `coin.control` / `rice.control` are framework now; `rice.settle`
-        // is the shop's half of the same books and stays full, because what it adds is already priced. They are listed
-        // here because a capability a script cannot name is a capability no script can use: the shelf script that buys
-        // rice was rejected for declaring rice.control once already, and the only symptom was an empty shop.
-        "coin.control", "rice.control", "rice.settle",
-        // 2026-11-12：定级表里唯一还留在 operator 的一格，所以它也是这个名单上唯一还高于 agent 的名字——于是
-        // 加载期那条"脚本只能声明它所在目录够得着的能力"仍然是活的，不是一条已经没人能触发的死代码。
-        // 一个 agent 目录（draft / live）里的脚本声明它 → 加载期拒绝；只有人写进 scripts/full 的脚本能声
-        // 明并使用它。模型写不出 trusted 目录里的文件（docs/25 §2），所以这不是一条给模型的路。
-        Capabilities.IdentityControl
-    };
     private readonly ICatalog _catalog;
     private readonly IModuleTypeCatalog _types;
     private readonly IScriptExecutor _executor;
@@ -639,9 +607,13 @@ public sealed partial class GraphManager : IGraphRuntime, IModule
             return $"memoryLimitBytes must be 1 MiB..256 MiB (got {m.MemoryLimitBytes}).";
         if (m.TrustDomain == TrustDomain.Restricted)
             return "Restricted scripts need the process-isolated runner, which this host does not have.";
-        if (m.Capabilities is null || m.Capabilities.Any(c => !AllowedCapabilities.Contains(c)))
-            return $"Unsupported capability: {string.Join(", ", m.Capabilities ?? [])}. " +
-                   $"Allowed: {string.Join(", ", AllowedCapabilities.Order(StringComparer.Ordinal))}.";
+        if (m.Capabilities is null || m.Capabilities.Any(c => !AccessLevels.Known.Contains(c)))
+            // The table is the one place that says both "this name exists" and "how deep it is". The separate whitelist
+            // this replaced drifted twice — `trading.read` and `adapters.raw` were in the table but not in the list, so
+            // two scripts that only wanted to read were refused as "unsupported capability", and the only symptom was
+            // that their tools never appeared (2026-12-14).
+            return $"Unsupported capability: {string.Join(", ", m.Capabilities ?? [])}. "
+                   + $"Known: {string.Join(", ", AccessLevels.Known.Order(StringComparer.Ordinal))}.";
         // What a script declares it may reach, it may only declare at its own level. A draft script lives at the model's
         // level, so "read the graph" is available to it and "rewrite a provider" is not — and the refusal happens when
         // the file is loaded, not when the call is attempted, because a script that can never succeed should say so
