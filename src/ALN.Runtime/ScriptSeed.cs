@@ -138,7 +138,7 @@ public sealed class ScriptSeed(string programRoot, string dataRoot)
 
     脚本能碰多深的接口，**由它住在哪个目录决定，不由 manifest 决定**（manifest 是你能写的文件，所以不能当证据）。
     目录现在就是等级：`draft/` 和 `live/` 是 agent，`scripts/agent` 也是 agent，`scripts/operator` 是 operator，
-    `scripts/full` 是 full，`scripts/builtin`（随程序发布）是 framework。所以：
+    `scripts/full` 是 full，`resources/scripts/builtin`（随程序发布，在程序目录里而不是数据根）是 framework。所以：
 
     - manifest 的 `capabilities` 里写一个超出你这个等级的（比如 `models.control`），这个脚本**会被拒绝加载**，原因会写在
       `scripts_reload` 的回答里；
