@@ -1,6 +1,7 @@
 using System.Reflection;
 using ALN.Contracts;
 using ALN.Contracts.Sessions;
+using ALN.Graph.Contracts;
 
 namespace ALN.Tests;
 
@@ -98,6 +99,28 @@ public sealed class AccessLevelTests
 
         // The primitives being a *model's* decision at any level — identity, not depth — is pinned end to end in
         // CoinTests.A_model_is_never_allowed_to_move_money_whatever_its_level, because it needs a registered verb.
+    }
+
+    [Fact]
+    public void Every_capability_the_code_can_name_is_in_the_table()
+    {
+        // The table is the single answer to "does this name exist, and how deep is it" — for verbs, for tools' grants
+        // and for what a script may declare. A name that exists as a constant and not in the table is a name somebody
+        // will later refuse as "unsupported", with an empty tool list as the only symptom (trading.read and
+        // adapters.raw both went that way on 2026-12-14).
+        var names = new[] { typeof(Capabilities), typeof(ScriptCapabilities) }
+            .SelectMany(type => type.GetFields(BindingFlags.Public | BindingFlags.Static))
+            .Where(field => field.IsLiteral && field.FieldType == typeof(string))
+            .Select(field => (string)field.GetRawConstantValue()!)
+            .ToArray();
+
+        Assert.NotEmpty(names);
+        foreach (var name in names) Assert.Contains(name, AccessLevels.Known);
+
+        // The two families the whole level discussion is about, stated here so a rename cannot quietly move them.
+        Assert.Equal(AccessLevel.Framework, AccessLevels.Of("coin.control"));
+        Assert.Equal(AccessLevel.Framework, AccessLevels.Of("rice.control"));
+        Assert.Equal(AccessLevel.Full, AccessLevels.Of("rice.settle"));
     }
 
     [Fact]
