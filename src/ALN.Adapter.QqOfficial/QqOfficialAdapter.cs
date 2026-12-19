@@ -21,6 +21,7 @@ public sealed class QqOfficialAdapter : AdapterBase, IAdapterHealth, IAdapterIde
     private readonly IEventSink _sink;
     private readonly IModuleLogger _log;
     private readonly IBinaryFileAccess? _files;
+    private readonly HttpClient _mediaHttp = new() { Timeout = TimeSpan.FromSeconds(20) };
     private readonly ProactiveRateLimiter _proactiveLimiter = new();
 
     private CancellationTokenSource? _run;
@@ -119,55 +120,57 @@ public sealed class QqOfficialAdapter : AdapterBase, IAdapterHealth, IAdapterIde
         }
     }
 
-    private ValueTask HandleC2CAsync(JsonElement payload)
+    private async ValueTask HandleC2CAsync(JsonElement payload)
     {
         var d = QqOfficialProtocol.Prop(payload, "d");
         var openId = QqOfficialProtocol.Str(QqOfficialProtocol.Prop(d, "author"), "user_openid");
-        if (string.IsNullOrEmpty(openId)) return ValueTask.CompletedTask;
+        if (string.IsNullOrEmpty(openId)) return;
 
         var msgId = QqOfficialProtocol.Str(d, "id") ?? "";
         var eventId = QqOfficialProtocol.Str(payload, "id") ?? "";
         var conversationId = QqOfficialProtocol.PrivatePrefix + NormalizeId(openId);
         var content = QqOfficialProtocol.CleanContent(QqOfficialProtocol.Str(d, "content"));
-        if (string.IsNullOrWhiteSpace(content) && !HasAttachments(d)) return ValueTask.CompletedTask;
+        if (string.IsNullOrWhiteSpace(content) && !HasAttachments(d)) return;
 
         TrackReply(conversationId, msgId, eventId, openId);
         Interlocked.Increment(ref _messagesReceived);
-        return PublishAsync(conversationId, msgId, content,
+        var attachments = await ParseAttachmentsAsync(d).ConfigureAwait(false);
+        await PublishAsync(conversationId, msgId, content,
             QqOfficialProtocol.ParseTimestamp(QqOfficialProtocol.Prop(d, "timestamp")),
             NormalizeId(openId), mentionsSelf: true,
-            senderName: ShortId(openId), attachments: ParseAttachments(d));
+            senderName: ShortId(openId), attachments: attachments).ConfigureAwait(false);
     }
 
-    private ValueTask HandleGroupAsync(JsonElement payload, bool fromAtEvent)
+    private async ValueTask HandleGroupAsync(JsonElement payload, bool fromAtEvent)
     {
         var d = QqOfficialProtocol.Prop(payload, "d");
         var groupOpenId = QqOfficialProtocol.Str(d, "group_openid");
         var author = QqOfficialProtocol.Prop(d, "author");
         var memberOpenId = QqOfficialProtocol.Str(author, "member_openid");
-        if (string.IsNullOrEmpty(groupOpenId) || string.IsNullOrEmpty(memberOpenId)) return ValueTask.CompletedTask;
+        if (string.IsNullOrEmpty(groupOpenId) || string.IsNullOrEmpty(memberOpenId)) return;
         // 全量模式下机器人自己/其他机器人的消息不回，避免死循环
-        if (QqOfficialProtocol.Bool(author, "bot")) return ValueTask.CompletedTask;
+        if (QqOfficialProtocol.Bool(author, "bot")) return;
 
         var msgId = QqOfficialProtocol.Str(d, "id") ?? "";
-        if (!string.IsNullOrEmpty(msgId) && !_recentGroupMsgIds.TryAdd(msgId, DateTime.UtcNow)) return ValueTask.CompletedTask;
+        if (!string.IsNullOrEmpty(msgId) && !_recentGroupMsgIds.TryAdd(msgId, DateTime.UtcNow)) return;
         TrimRecent();
 
         var eventId = QqOfficialProtocol.Str(payload, "id") ?? "";
         var conversationId = QqOfficialProtocol.GroupPrefix + NormalizeId(groupOpenId);
         var content = QqOfficialProtocol.CleanContent(QqOfficialProtocol.Str(d, "content"));
-        if (string.IsNullOrWhiteSpace(content) && !HasAttachments(d)) return ValueTask.CompletedTask;
+        if (string.IsNullOrWhiteSpace(content) && !HasAttachments(d)) return;
 
         var mentions = QqOfficialProtocol.Prop(d, "mentions");
         var mentionsBot = fromAtEvent || QqOfficialProtocol.MentionsBot(mentions);
         TrackReply(conversationId, msgId, eventId, groupOpenId);
         Interlocked.Increment(ref _messagesReceived);
+        var attachments = await ParseAttachmentsAsync(d).ConfigureAwait(false);
         var nickname = QqOfficialProtocol.Str(author, "member_nickname") ?? QqOfficialProtocol.Str(author, "username");
-        return PublishAsync(conversationId, msgId, content,
+        await PublishAsync(conversationId, msgId, content,
             QqOfficialProtocol.ParseTimestamp(QqOfficialProtocol.Prop(d, "timestamp")),
             NormalizeId(memberOpenId), mentionsSelf: mentionsBot,
             senderName: string.IsNullOrWhiteSpace(nickname) ? ShortId(memberOpenId) : nickname,
-            attachments: ParseAttachments(d));
+            attachments: attachments).ConfigureAwait(false);
     }
 
     private ValueTask HandleGuildAsync(JsonElement payload)
@@ -659,18 +662,68 @@ public sealed class QqOfficialAdapter : AdapterBase, IAdapterHealth, IAdapterIde
         return a.ValueKind == JsonValueKind.Array && a.GetArrayLength() > 0;
     }
 
-    private static List<InboundAttachment>? ParseAttachments(JsonElement d)
+    private const int MaxInlineImageBytes = 8 * 1024 * 1024;
+
+    private async Task<List<InboundAttachment>?> ParseAttachmentsAsync(JsonElement d)
     {
         var arr = QqOfficialProtocol.Prop(d, "attachments");
         if (arr.ValueKind != JsonValueKind.Array || arr.GetArrayLength() == 0) return null;
         var result = new List<InboundAttachment>();
         foreach (var a in arr.EnumerateArray())
         {
-            // 官方给的是 URL，需要下载；这里不阻塞入站主链路，交给上层媒体模块按 URL 取。
-            // ALN 的 InboundAttachment 要字节，受限于适配器不持有文件口，图片降级为空字节并记录类型。
             var url = QqOfficialProtocol.Str(a, "url");
-            if (!string.IsNullOrEmpty(url))
-                result.Add(new InboundAttachment(MediaKind.Image, GuessMediaType(url), []));
+            if (string.IsNullOrEmpty(url)) continue;
+            var mediaType = GuessMediaType(url);
+            try
+            {
+                // 官方事件给的是临时下载 URL（qpic.cn），不需要 QQBot token；用一个独立、
+                // 有超时和大小上限的 HttpClient 取真实字节。下载失败不能丢掉消息正文：
+                // 跳过这张图、留一条日志，让文字照常投递（docs/28 的"回执而非失败"）。
+                using var resp = await _mediaHttp.GetAsync(url, HttpCompletionOption.ResponseHeadersRead)
+                    .ConfigureAwait(false);
+                if (!resp.IsSuccessStatusCode)
+                {
+                    _log.Warn("官方QQ图片下载失败", new Dictionary<string, string>
+                    { ["status"] = ((int)resp.StatusCode).ToString(), ["url"] = Truncate(url, 160) });
+                    continue;
+                }
+                var declared = resp.Content.Headers.ContentLength;
+                if (declared is > MaxInlineImageBytes)
+                {
+                    _log.Warn("官方QQ图片过大，跳过", new Dictionary<string, string>
+                    { ["bytes"] = declared?.ToString() ?? "?", ["url"] = Truncate(url, 160) });
+                    continue;
+                }
+                using var buffer = new MemoryStream();
+                using var imgStream = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false);
+                var chunk = new byte[16 * 1024];
+                long total = 0;
+                while (true)
+                {
+                    var read = await imgStream.ReadAsync(chunk.AsMemory()).ConfigureAwait(false);
+                    if (read == 0) break;
+                    total += read;
+                    if (total > MaxInlineImageBytes)
+                    {
+                        _log.Warn("官方QQ图片下载超过上限，跳过", new Dictionary<string, string>
+                        { ["url"] = Truncate(url, 160) });
+                        buffer.SetLength(0);
+                        break;
+                    }
+                    buffer.Write(chunk, 0, read);
+                }
+                if (buffer.Length == 0) continue;
+                // Content-Type 比 URL 后缀可靠：qpic 的图片 URL 常常没有扩展名。
+                var ct = resp.Content.Headers.ContentType?.MediaType;
+                if (!string.IsNullOrEmpty(ct) && ct.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
+                    mediaType = ct!;
+                result.Add(new InboundAttachment(MediaKind.Image, mediaType, buffer.ToArray()));
+            }
+            catch (Exception ex)
+            {
+                _log.Warn("官方QQ图片下载异常", new Dictionary<string, string>
+                { ["error"] = ex.Message, ["url"] = Truncate(url, 160) });
+            }
         }
         return result.Count == 0 ? null : result;
     }
