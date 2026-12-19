@@ -7,6 +7,7 @@
     <ProjectReference Include="..\ALN.Api\ALN.Api.csproj" />
     <ProjectReference Include="..\ALN.Adapter.File\ALN.Adapter.File.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\ALN.Adapter.Qq\ALN.Adapter.Qq.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\ALN.Adapter.QqOfficial\ALN.Adapter.QqOfficial.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\ALN.BundledModules\ALN.BundledModules.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\ALN.Model.OpenAIChat\ALN.Model.OpenAIChat.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\ALN.Ssh\ALN.Ssh.csproj" />
@@ -40,6 +41,8 @@
                    PluginJson="..\ALN.Adapter.File\plugin.json" />
     <ModulePackage Include="adapter.qq" Project="..\ALN.Adapter.Qq\ALN.Adapter.Qq.csproj"
                    PluginJson="..\ALN.Adapter.Qq\plugin.json" />
+    <ModulePackage Include="adapter.qq-official" Project="..\ALN.Adapter.QqOfficial\ALN.Adapter.QqOfficial.csproj"
+                   PluginJson="..\ALN.Adapter.QqOfficial\plugin.json" />
     <ModulePackage Include="model.openai-chat" Project="..\ALN.Model.OpenAIChat\ALN.Model.OpenAIChat.csproj"
                    PluginJson="..\ALN.Model.OpenAIChat\plugin.json" />
     <ModulePackage Include="archive" Project="..\ALN.Archive\ALN.Archive.csproj"

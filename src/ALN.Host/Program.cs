@@ -420,6 +420,15 @@ if (!qqPackage.Ok || qqPackage.Value is null)
     Console.Error.WriteLine(qqPackage.Error?.Message ?? "QQ adapter module load failed.");
     return 1;
 }
+// 官方 QQ Bot 适配器：和 OneBot 适配器一样按显式路径加载。失败即致命——留着引用它却不注册的规格
+// 会让宿主半盲启动。注意这里必须在恢复规格之前注册类型（见下方 Restore）。
+var qqOfficialPackage = await modulePackages.LoadAsync(
+    Path.Combine(AppContext.BaseDirectory, "modules", "adapter.qq-official"), ModulePackageKind.Plugin, CancellationToken.None);
+if (!qqOfficialPackage.Ok || qqOfficialPackage.Value is null)
+{
+    Console.Error.WriteLine(qqOfficialPackage.Error?.Message ?? "Official QQ adapter module load failed.");
+    return 1;
+}
 
 // The purse's narrow port is published *here*, before any dropped package is loaded, and that ordering is the point:
 // a plugin finds host services by looking them up while it starts, so a port that is published later is a port that is

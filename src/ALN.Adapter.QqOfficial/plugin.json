@@ -1,0 +1,21 @@
+{
+  "id": "aln.adapter.qq-official",
+  "version": "1.0.0",
+  "entryAssembly": "ALN.Adapter.QqOfficial.dll",
+  "entryType": "ALN.Adapter.QqOfficial.QqOfficialModule",
+  "provides": [
+    {
+      "typeId": "adapter.qq-official",
+      "parentTypeId": "adapter",
+      "isAbstract": false
+    }
+  ],
+  "dependencies": [
+    {
+      "id": "aln.bundled.runtime",
+      "versionRange": "*",
+      "optional": false
+    }
+  ],
+  "reloadPolicy": "replace"
+}
