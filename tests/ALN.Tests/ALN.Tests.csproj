@@ -31,6 +31,7 @@
     <ProjectReference Include="..\..\src\ALN.Scripting.Jint\ALN.Scripting.Jint.csproj" />
     <ProjectReference Include="..\..\src\ALN.Adapter.File\ALN.Adapter.File.csproj" />
     <ProjectReference Include="..\..\src\ALN.Adapter.Qq\ALN.Adapter.Qq.csproj" />
+    <ProjectReference Include="..\..\src\ALN.Adapter.QqOfficial\ALN.Adapter.QqOfficial.csproj" />
     <ProjectReference Include="..\..\src\ALN.Clock\ALN.Clock.csproj" />
     <ProjectReference Include="..\..\src\ALN.Api\ALN.Api.csproj" />
     <ProjectReference Include="..\..\src\ALN.Archive\ALN.Archive.csproj" />
