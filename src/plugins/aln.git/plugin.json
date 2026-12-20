@@ -1,0 +1,10 @@
+{
+  "id": "aln.git",
+  "version": "1.0.0",
+  "contracts": "2",
+  "entryAssembly": "Aln.Git.dll",
+  "entryType": "Aln.Git.GitPlugin",
+  "provides": [],
+  "dependencies": [],
+  "reloadPolicy": "replace"
+}

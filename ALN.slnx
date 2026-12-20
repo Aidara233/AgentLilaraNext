@@ -29,6 +29,7 @@
   </Folder>
   <Folder Name="/src/plugins/">
     <Project Path="src/plugins/aln.documents/Aln.Documents.csproj" />
+    <Project Path="src/plugins/aln.git/Aln.Git.csproj" />
     <Project Path="src/plugins/aln.trading/Aln.Trading.csproj" />
   </Folder>
   <Folder Name="/tests/">
