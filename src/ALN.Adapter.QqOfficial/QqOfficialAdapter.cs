@@ -238,10 +238,11 @@ public sealed class QqOfficialAdapter : AdapterBase, IAdapterHealth, IAdapterIde
         // 而是明确失败——让调用方知道这条回复发不出去，而不是悄悄变成一次主动打扰。
         var replyWindow = TimeSpan.FromMinutes(60);
         _replies.TryGetValue(channelId, out var ctx);
-        // 引用回复：优先用显式 REFIDX_，否则用本条被动回复对应入站消息的 msg_idx
-        var referenceId = message.ReplyTo is { } rto && rto.StartsWith("REFIDX_", StringComparison.Ordinal)
-            ? rto
-            : (string.IsNullOrEmpty(message.ReplyTo) || message.ReplyTo == ctx?.MsgId) ? ctx?.RefIdx : null;
+        // 引用回复由模型显式决定：speak 的 quote=true 传 "REFIDX" 表示引用本条入站，
+        // 也可直接指定 REFIDX_...；ReplyTo 平时是被动回复的 msg_id，不自动变成引用。
+        var referenceId = message.ReplyTo == "REFIDX" ? ctx?.RefIdx
+            : message.ReplyTo is { } rto && rto.StartsWith("REFIDX_", StringComparison.Ordinal) ? rto
+            : null;
         if (ctx is not null && DateTime.UtcNow - ctx.At > replyWindow)
             return Result<SendResult>.Failure(new Error(ErrorCode.Unavailable,
                 $"频道 {channelId} 的被动回复窗口（60 分钟）已过期，请以主动消息动作显式发送"));

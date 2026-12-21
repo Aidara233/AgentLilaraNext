@@ -1623,9 +1623,10 @@ public sealed partial class GraphManager : IGraphRuntime, IModule
                         mount.Target, "session.tool.speak", "allowed", call.Id), cancellationToken).ConfigureAwait(false);
                     try
                     {
+                        var replyTo = arguments.Quote == true ? "REFIDX" : null;
                         var sent = await api.DeliverAsync(current.EventId, channelMessage.Channel, binding.Adapter,
                             binding.PlatformConversationId, MessageBlock.Flatten(layout), ChannelReplyModes.Default,
-                            channelMessage.PlatformMessageId, cancellationToken, layout).ConfigureAwait(false);
+                            replyTo, cancellationToken, layout).ConfigureAwait(false);
                         // The Session's own view of what it said is the plain-text flattening: the transcript is text,
                         // and what actually appeared as a mention or a picture is the platform's business.
                         return Result<SessionToolResult>.Success(new SessionToolResult(
@@ -1650,8 +1651,9 @@ public sealed partial class GraphManager : IGraphRuntime, IModule
                     // Past the guard above, so this is a sentence: `arguments.Text` may only be null when blocks were
                     // given, and that case returned earlier.
                     var said = arguments.Text!;
+                    var replyTo = arguments.Quote == true ? "REFIDX" : null;
                     var parts = await api.DeliverAsync(current.EventId, channelMessage.Channel, binding.Adapter,
-                        binding.PlatformConversationId, said, mode, channelMessage.PlatformMessageId, cancellationToken)
+                        binding.PlatformConversationId, said, mode, replyTo, cancellationToken)
                         .ConfigureAwait(false);
                     // SpokenText is how the Session learns what the conversation now has from its own side; without
                     // it a reply sent through a tool would vanish from the model's view of its own words.
@@ -2270,7 +2272,7 @@ public sealed partial class GraphManager : IGraphRuntime, IModule
         /// other is a layout, and a caller that sends both has not decided which one is the message.
         /// </summary>
         private sealed record SessionSpeakArguments(string? Text = null, string? Mode = null,
-            IReadOnlyList<SessionSpeakBlock>? Blocks = null);
+            IReadOnlyList<SessionSpeakBlock>? Blocks = null, bool? Quote = null);
 
         /// <summary>
         /// One block as the model writes it: <c>{"type":"text","text":…}</c>, <c>{"type":"at","who":"sender"}</c>,
