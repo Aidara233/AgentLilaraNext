@@ -69,6 +69,69 @@ public sealed class QqOfficialProtocolTests
     }
 
     [Fact]
+    public void Clean_content_maps_mentions_to_nicknames()
+    {
+        var mentions = JsonDocument.Parse("""
+            [
+              {"member_openid":"AAA","id":"U1","member_nickname":"烟雨任平生","is_you":false},
+              {"member_openid":"BBB","id":"U2","username":"sectlying","is_you":true}
+            ]
+            """).RootElement;
+        Assert.Equal("你好 @烟雨任平生 @sectlying 在吗",
+            QqOfficialProtocol.CleanContent("你好 <@AAA> <@BBB> 在吗", mentions));
+        Assert.Equal("@全体成员 集合",
+            QqOfficialProtocol.CleanContent("<@all> 集合", mentions));
+        Assert.Equal("你好 @烟雨任平生 @用户 在吗",
+            QqOfficialProtocol.CleanContent("你好 <@aaa> <@UNKNOWN> 在吗", mentions));
+    }
+
+    [Fact]
+    public void Format_outbound_at_tags_uses_official_markdown_syntax()
+    {
+        Assert.Equal("你好 <qqbot-at-user id=\"44A4C9258413A911FC17BB55A4595128\" /> 在吗",
+            QqOfficialProtocol.FormatOutboundAtTags("你好 <@44A4C9258413A911FC17BB55A4595128> 在吗"));
+        // 非十六进制 id 不转换，避免正文里的尖括号被当成 @ 注入
+        Assert.Equal("不要 <@all> 或 <@script>",
+            QqOfficialProtocol.FormatOutboundAtTags("不要 <@all> 或 <@script>"));
+    }
+
+    [Fact]
+    public void Payloads_carry_message_reference_when_replying_to_a_quoted_message()
+    {
+        var text = QqOfficialProtocol.BuildTextPayload("收到", "msg-1", null, 2, "REFIDX_abc");
+        Assert.Equal("REFIDX_abc", text["message_reference"]!["message_id"]!.GetValue<string>());
+        Assert.Equal(0, text["msg_type"]!.GetValue<int>());
+
+        var md = QqOfficialProtocol.BuildMarkdownPayload("<qqbot-at-user id=\"44A4C9258413A911FC17BB55A4595128\" />",
+            "msg-1", null, 2, "REFIDX_abc");
+        Assert.Equal(2, md["msg_type"]!.GetValue<int>());
+        Assert.Contains("qqbot-at-user", md["markdown"]!["content"]!.GetValue<string>());
+        Assert.Null(md["content"]); // 传了 markdown 后 content 必须为空
+        Assert.Equal("REFIDX_abc", md["message_reference"]!["message_id"]!.GetValue<string>());
+
+        Assert.Null(QqOfficialProtocol.BuildTextPayload("收到", null, null, 1)["message_reference"]);
+    }
+
+    [Fact]
+    public void Scene_ext_and_quoted_message_are_parsed_into_inbound_text()
+    {
+        var d = JsonDocument.Parse("""
+            {
+              "message_scene": {"source": "default", "ext": ["msg_idx=REFIDX_cur==", "ref_msg_idx=REFIDX_old=="]},
+              "msg_elements": [{"message_type": 103, "content": "原文 <@AAA> 你好"}],
+              "mentions": [{"member_openid": "AAA", "member_nickname": "烟雨任平生"}]
+            }
+            """).RootElement;
+        QqOfficialProtocol.ParseSceneExt(d, out var msgIdx, out var refIdx);
+        Assert.Equal("REFIDX_cur==", msgIdx);
+        Assert.Equal("REFIDX_old==", refIdx);
+
+        var text = QqOfficialProtocol.ComposeInboundContent("我同意 <@AAA>",
+            QqOfficialProtocol.Prop(d, "mentions"), d);
+        Assert.Equal("[引用：原文 @烟雨任平生 你好]\n我同意 @烟雨任平生", text);
+    }
+
+    [Fact]
     public void Text_payload_carries_msg_id_seq_and_msg_type_zero()
     {
         var p = QqOfficialProtocol.BuildTextPayload("你好", "msg-1", "evt-1", 3);

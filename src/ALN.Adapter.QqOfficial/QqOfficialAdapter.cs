@@ -35,6 +35,8 @@ public sealed class QqOfficialAdapter : AdapterBase, IAdapterHealth, IAdapterIde
         public required string MsgId;
         public required string EventId;
         public required string RawOpenId;
+        /// <summary>入站 message_scene.ext 的 msg_idx，用于出站 message_reference 引用回复。</summary>
+        public string? RefIdx;
         public int Seq;
         public DateTime At;
     }
@@ -129,10 +131,12 @@ public sealed class QqOfficialAdapter : AdapterBase, IAdapterHealth, IAdapterIde
         var msgId = QqOfficialProtocol.Str(d, "id") ?? "";
         var eventId = QqOfficialProtocol.Str(payload, "id") ?? "";
         var conversationId = QqOfficialProtocol.PrivatePrefix + NormalizeId(openId);
-        var content = QqOfficialProtocol.CleanContent(QqOfficialProtocol.Str(d, "content"));
+        var mentions = QqOfficialProtocol.Prop(d, "mentions");
+        var content = QqOfficialProtocol.ComposeInboundContent(QqOfficialProtocol.Str(d, "content"), mentions, d);
         if (string.IsNullOrWhiteSpace(content) && !HasAttachments(d)) return;
 
-        TrackReply(conversationId, msgId, eventId, openId);
+        QqOfficialProtocol.ParseSceneExt(d, out var msgIdx, out _);
+        TrackReply(conversationId, msgId, eventId, openId, msgIdx);
         Interlocked.Increment(ref _messagesReceived);
         var attachments = await ParseAttachmentsAsync(d).ConfigureAwait(false);
         await PublishAsync(conversationId, msgId, content,
@@ -157,12 +161,13 @@ public sealed class QqOfficialAdapter : AdapterBase, IAdapterHealth, IAdapterIde
 
         var eventId = QqOfficialProtocol.Str(payload, "id") ?? "";
         var conversationId = QqOfficialProtocol.GroupPrefix + NormalizeId(groupOpenId);
-        var content = QqOfficialProtocol.CleanContent(QqOfficialProtocol.Str(d, "content"));
+        var mentions = QqOfficialProtocol.Prop(d, "mentions");
+        var content = QqOfficialProtocol.ComposeInboundContent(QqOfficialProtocol.Str(d, "content"), mentions, d);
         if (string.IsNullOrWhiteSpace(content) && !HasAttachments(d)) return;
 
-        var mentions = QqOfficialProtocol.Prop(d, "mentions");
         var mentionsBot = fromAtEvent || QqOfficialProtocol.MentionsBot(mentions);
-        TrackReply(conversationId, msgId, eventId, groupOpenId);
+        QqOfficialProtocol.ParseSceneExt(d, out var msgIdx, out _);
+        TrackReply(conversationId, msgId, eventId, groupOpenId, msgIdx);
         Interlocked.Increment(ref _messagesReceived);
         var attachments = await ParseAttachmentsAsync(d).ConfigureAwait(false);
         var nickname = QqOfficialProtocol.Str(author, "member_nickname") ?? QqOfficialProtocol.Str(author, "username");
@@ -182,10 +187,12 @@ public sealed class QqOfficialAdapter : AdapterBase, IAdapterHealth, IAdapterIde
         var msgId = QqOfficialProtocol.Str(d, "id") ?? "";
         var eventId = QqOfficialProtocol.Str(payload, "id") ?? "";
         var conversationId = QqOfficialProtocol.GuildPrefix + channelIdRaw;
-        var content = QqOfficialProtocol.CleanContent(QqOfficialProtocol.Str(d, "content"));
+        var content = QqOfficialProtocol.ComposeInboundContent(QqOfficialProtocol.Str(d, "content"),
+            QqOfficialProtocol.Prop(d, "mentions"), d);
         if (string.IsNullOrWhiteSpace(content)) return ValueTask.CompletedTask;
 
-        TrackReply(conversationId, msgId, eventId, channelIdRaw);
+        QqOfficialProtocol.ParseSceneExt(d, out var msgIdx, out _);
+        TrackReply(conversationId, msgId, eventId, channelIdRaw, msgIdx);
         Interlocked.Increment(ref _messagesReceived);
         var name = QqOfficialProtocol.Str(QqOfficialProtocol.Prop(d, "author"), "username");
         return PublishAsync(conversationId, msgId, content,
@@ -219,13 +226,22 @@ public sealed class QqOfficialAdapter : AdapterBase, IAdapterHealth, IAdapterIde
                 $"无法识别的会话 id（应为 group_/private_/guild_ 前缀）：{message.PlatformConversationId}"));
 
         var blocks = message.Blocks ?? [];
-        var text = blocks.Count > 0 ? BuildOutgoingText(blocks) : message.Text;
+        var isGroup = message.PlatformConversationId.StartsWith(QqOfficialProtocol.GroupPrefix, StringComparison.Ordinal);
+        var hasMention = blocks.Any(b => b is MentionBlock);
+        // 图片/文件块：先上传取 file_info，一次只发一个媒体；失败降级为文字并说明
+        var media = blocks.OfType<ImageBlock>().FirstOrDefault()?.Picture
+                    ?? blocks.OfType<FileBlock>().FirstOrDefault()?.File;
+        var text = blocks.Count > 0 ? BuildOutgoingText(blocks, plainMention: isGroup && media is not null) : message.Text;
         var note = string.Empty;
 
         // 被动回复窗口 60 分钟（官方 2026-11-17 由 5 分钟延长）；过期不自动降级为主动消息，
         // 而是明确失败——让调用方知道这条回复发不出去，而不是悄悄变成一次主动打扰。
         var replyWindow = TimeSpan.FromMinutes(60);
         _replies.TryGetValue(channelId, out var ctx);
+        // 引用回复：优先用显式 REFIDX_，否则用本条被动回复对应入站消息的 msg_idx
+        var referenceId = message.ReplyTo is { } rto && rto.StartsWith("REFIDX_", StringComparison.Ordinal)
+            ? rto
+            : (string.IsNullOrEmpty(message.ReplyTo) || message.ReplyTo == ctx?.MsgId) ? ctx?.RefIdx : null;
         if (ctx is not null && DateTime.UtcNow - ctx.At > replyWindow)
             return Result<SendResult>.Failure(new Error(ErrorCode.Unavailable,
                 $"频道 {channelId} 的被动回复窗口（60 分钟）已过期，请以主动消息动作显式发送"));
@@ -245,26 +261,27 @@ public sealed class QqOfficialAdapter : AdapterBase, IAdapterHealth, IAdapterIde
         var eventIdForReply = string.IsNullOrEmpty(ctx?.MsgId) ? ctx?.EventId : null;
 
         JsonObject payload;
-        // 图片/文件块：先上传取 file_info，一次只发一个媒体；失败降级为文字并说明
-        var media = blocks.OfType<ImageBlock>().FirstOrDefault()?.Picture
-                    ?? blocks.OfType<FileBlock>().FirstOrDefault()?.File;
         if (media is not null)
         {
             var fileInfo = await UploadMediaAsync(media, url, cancellationToken).ConfigureAwait(false);
             if (fileInfo is not null)
-                payload = QqOfficialProtocol.BuildMediaPayload(fileInfo, ctx?.MsgId, eventIdForReply, msgSeq);
+                payload = QqOfficialProtocol.BuildMediaPayload(fileInfo, ctx?.MsgId, eventIdForReply, msgSeq, referenceId);
             else
             {
                 note = "附件上传失败，改为文字发送";
                 payload = QqOfficialProtocol.BuildTextPayload(string.IsNullOrWhiteSpace(text) ? "[附件]" : text,
-                    ctx?.MsgId, eventIdForReply, msgSeq);
+                    ctx?.MsgId, eventIdForReply, msgSeq, referenceId);
             }
         }
         else
         {
             if (string.IsNullOrWhiteSpace(text))
                 return Result<SendResult>.Failure(new Error(ErrorCode.Invalid, "出站文本不能为空。"));
-            payload = QqOfficialProtocol.BuildTextPayload(FormatMentions(blocks, text), ctx?.MsgId, eventIdForReply, msgSeq);
+            // 群聊 @ 用户官方只支持 markdown 消息 + <qqbot-at-user id="..." />
+            payload = isGroup && hasMention
+                ? QqOfficialProtocol.BuildMarkdownPayload(QqOfficialProtocol.FormatOutboundAtTags(text),
+                    ctx?.MsgId, eventIdForReply, msgSeq, referenceId)
+                : QqOfficialProtocol.BuildTextPayload(text, ctx?.MsgId, eventIdForReply, msgSeq, referenceId);
         }
 
         using var req = new HttpRequestMessage(HttpMethod.Post, url)
@@ -288,7 +305,7 @@ public sealed class QqOfficialAdapter : AdapterBase, IAdapterHealth, IAdapterIde
             string.IsNullOrEmpty(note) ? null : note, PlatformMessageId: platformId));
     }
 
-    private static string BuildOutgoingText(IReadOnlyList<MessageBlock> blocks)
+    private static string BuildOutgoingText(IReadOnlyList<MessageBlock> blocks, bool plainMention = false)
     {
         var sb = new StringBuilder();
         foreach (var block in blocks)
@@ -296,19 +313,13 @@ public sealed class QqOfficialAdapter : AdapterBase, IAdapterHealth, IAdapterIde
             switch (block)
             {
                 case TextBlock t: sb.Append(t.Text); break;
-                case MentionBlock m: sb.Append("<@").Append(m.Id).Append('>'); break;
+                case MentionBlock m: sb.Append(plainMention ? "@" + m.Id : "<@" + m.Id + ">"); break;
                 case ImageBlock: sb.Append("[图片]"); break;
                 case FileBlock f: sb.Append("[文件：").Append(f.SuggestedName).Append(']'); break;
                 case FaceBlock: break;
             }
         }
         return sb.ToString().Trim();
-    }
-
-    private static string FormatMentions(IReadOnlyList<MessageBlock> blocks, string text)
-    {
-        // MentionBlock 的 AsText 是 @id；官方正文要 <@openid>，BuildOutgoingText 已处理，这里仅在纯文本视图下透传
-        return text;
     }
 
     private bool TryResolveUrl(string conversationId, out string url, out string channelId)
@@ -639,13 +650,16 @@ public sealed class QqOfficialAdapter : AdapterBase, IAdapterHealth, IAdapterIde
 
     private static string ShortId(string id) => string.IsNullOrEmpty(id) ? "" : id.Length <= 8 ? id : id[..8];
 
-    private void TrackReply(string channelId, string msgId, string eventId, string rawOpenId)
+    private void TrackReply(string channelId, string msgId, string eventId, string rawOpenId, string? refIdx = null)
     {
         if (string.IsNullOrEmpty(msgId) && string.IsNullOrEmpty(eventId)) return;
         if (_replies.Count >= MaxReplyContexts)
             foreach (var old in _replies.OrderBy(kv => kv.Value.At).Take(50))
                 _replies.TryRemove(old.Key, out _);
-        _replies[channelId] = new ReplyContext { MsgId = msgId, EventId = eventId, RawOpenId = rawOpenId, At = DateTime.UtcNow };
+        _replies[channelId] = new ReplyContext
+        {
+            MsgId = msgId, EventId = eventId, RawOpenId = rawOpenId, RefIdx = refIdx, At = DateTime.UtcNow
+        };
     }
 
     private void TrimRecent()
