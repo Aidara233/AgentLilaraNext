@@ -212,7 +212,8 @@ public static class QqOfficialProtocol
     }
 
     // ── 出站 payload ──
-    public static JsonObject BuildTextPayload(string content, string? msgId, string? eventId, int msgSeq)
+    public static JsonObject BuildTextPayload(string content, string? msgId, string? eventId, int msgSeq,
+        string? referenceId = null)
     {
         var p = new JsonObject
         {
@@ -223,10 +224,28 @@ public static class QqOfficialProtocol
         // msg_id / event_id 二选一：优先 msg_id，无 msg_id 才退化到 event_id（官方要求）。
         if (!string.IsNullOrEmpty(msgId)) p["msg_id"] = msgId;
         else if (!string.IsNullOrEmpty(eventId)) p["event_id"] = eventId;
+        if (!string.IsNullOrEmpty(referenceId)) p["message_reference"] = new JsonObject { ["message_id"] = referenceId };
         return p;
     }
 
-    public static JsonObject BuildMediaPayload(string fileInfo, string? msgId, string? eventId, int msgSeq)
+    /// <summary>群聊 @ 用户只支持 markdown 消息 + &lt;qqbot-at-user id="member_openid" /&gt;。</summary>
+    public static JsonObject BuildMarkdownPayload(string markdown, string? msgId, string? eventId, int msgSeq,
+        string? referenceId = null)
+    {
+        var p = new JsonObject
+        {
+            ["msg_type"] = 2,
+            ["markdown"] = new JsonObject { ["content"] = Truncate(markdown, 4500) },
+            ["msg_seq"] = Math.Max(1, msgSeq)
+        };
+        if (!string.IsNullOrEmpty(msgId)) p["msg_id"] = msgId;
+        else if (!string.IsNullOrEmpty(eventId)) p["event_id"] = eventId;
+        if (!string.IsNullOrEmpty(referenceId)) p["message_reference"] = new JsonObject { ["message_id"] = referenceId };
+        return p;
+    }
+
+    public static JsonObject BuildMediaPayload(string fileInfo, string? msgId, string? eventId, int msgSeq,
+        string? referenceId = null)
     {
         var p = new JsonObject
         {
@@ -236,6 +255,7 @@ public static class QqOfficialProtocol
         };
         if (!string.IsNullOrEmpty(msgId)) p["msg_id"] = msgId;
         else if (!string.IsNullOrEmpty(eventId)) p["event_id"] = eventId;
+        if (!string.IsNullOrEmpty(referenceId)) p["message_reference"] = new JsonObject { ["message_id"] = referenceId };
         return p;
     }
 
@@ -301,10 +321,31 @@ public static class QqOfficialProtocol
     public static bool Bool(JsonElement obj, string name) =>
         obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.True;
 
-    /// <summary>content 里的 &lt;@openid&gt; 提及标记转成可读文本。</summary>
-    public static string CleanContent(string? content)
+    /// <summary>
+    /// content 里的 &lt;@openid&gt; 提及标记转成可读文本。
+    /// 官方 mentions[] 带 member_openid / id 与 member_nickname / username，按 id 映射成 @昵称；
+    /// &lt;@all&gt; 映射成 @全体成员；找不到名字时退回 @用户，不把 openid 原文暴露给下游。
+    /// </summary>
+    public static string CleanContent(string? content, JsonElement mentions = default)
     {
         if (string.IsNullOrEmpty(content)) return "";
+        var names = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (mentions.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var m in mentions.EnumerateArray())
+            {
+                if (m.ValueKind != JsonValueKind.Object) continue;
+                var name = Str(m, "member_nickname") ?? Str(m, "username") ?? Str(m, "nickname");
+                if (string.IsNullOrWhiteSpace(name)) continue;
+                var label = "@" + name.Trim();
+                foreach (var key in new[] { "member_openid", "user_openid", "id" })
+                {
+                    var id = Str(m, key);
+                    if (!string.IsNullOrEmpty(id)) names[id] = label;
+                }
+            }
+        }
+
         var text = content;
         var start = 0;
         while (true)
@@ -313,10 +354,99 @@ public static class QqOfficialProtocol
             if (open < 0) break;
             var close = text.IndexOf('>', open + 2);
             if (close < 0) break;
-            text = text.Remove(open, close - open + 1).Insert(open, "@用户");
-            start = open + 3;
+            var id = text.Substring(open + 2, close - open - 2);
+            var label = id == "all" ? "@全体成员"
+                : names.TryGetValue(id, out var n) ? n
+                : "@用户";
+            text = text.Remove(open, close - open + 1).Insert(open, label);
+            start = open + label.Length;
         }
         return text.Trim();
+    }
+
+    /// <summary>
+    /// 把出站正文里的 &lt;@id&gt; 转成官方群聊 markdown 的 @ 标签。
+    /// 只接受十六进制 openid，避免正文里的任意尖括号内容被当成 @ 注入。
+    /// </summary>
+    public static string FormatOutboundAtTags(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return "";
+        var sb = new StringBuilder();
+        var start = 0;
+        while (true)
+        {
+            var open = text.IndexOf("<@", start, StringComparison.Ordinal);
+            if (open < 0) break;
+            var close = text.IndexOf('>', open + 2);
+            if (close < 0) break;
+            var id = text.Substring(open + 2, close - open - 2);
+            if (IsHexOpenId(id))
+            {
+                sb.Append(text, start, open - start);
+                sb.Append("<qqbot-at-user id=\"").Append(id).Append("\" />");
+            }
+            else
+            {
+                sb.Append(text, start, close + 1 - start);
+            }
+            start = close + 1;
+        }
+        sb.Append(text, start, text.Length - start);
+        return sb.ToString();
+    }
+
+    private static bool IsHexOpenId(string s) =>
+        s.Length is >= 16 and <= 64 && s.All(Uri.IsHexDigit);
+
+    /// <summary>从 message_scene.ext 读取 msg_idx（当前消息引用索引）与 ref_msg_idx（被引用消息索引）。</summary>
+    public static void ParseSceneExt(JsonElement d, out string? msgIdx, out string? refMsgIdx)
+    {
+        msgIdx = null;
+        refMsgIdx = null;
+        var ext = Prop(Prop(d, "message_scene"), "ext");
+        if (ext.ValueKind != JsonValueKind.Array) return;
+        foreach (var item in ext.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String) continue;
+            var s = item.GetString();
+            if (string.IsNullOrEmpty(s)) continue;
+            var eq = s.IndexOf('=');
+            if (eq <= 0) continue;
+            var key = s[..eq];
+            var value = s[(eq + 1)..];
+            if (key == "msg_idx" && string.IsNullOrEmpty(msgIdx)) msgIdx = value;
+            else if (key == "ref_msg_idx" && string.IsNullOrEmpty(refMsgIdx)) refMsgIdx = value;
+        }
+    }
+
+    /// <summary>从 msg_elements 中提取 message_type=103 的被引用消息原文，并做同样的 @ 清洗。</summary>
+    public static string? ExtractQuotedText(JsonElement d, JsonElement mentions) =>
+        FindQuote(Prop(d, "msg_elements"), mentions);
+
+    private static string? FindQuote(JsonElement elements, JsonElement mentions)
+    {
+        if (elements.ValueKind != JsonValueKind.Array) return null;
+        foreach (var el in elements.EnumerateArray())
+        {
+            if (el.ValueKind != JsonValueKind.Object) continue;
+            if (TryInt32(Prop(el, "message_type"), out var t) && t == 103)
+            {
+                var content = Str(el, "content");
+                if (!string.IsNullOrWhiteSpace(content))
+                    return Truncate(CleanContent(content, mentions), 300);
+            }
+            var nested = FindQuote(Prop(el, "msg_elements"), mentions);
+            if (nested is not null) return nested;
+        }
+        return null;
+    }
+
+    /// <summary>把被引用消息原文拼在正文前，让机器人看得见用户引用了哪条消息。</summary>
+    public static string ComposeInboundContent(string? content, JsonElement mentions, JsonElement d)
+    {
+        var text = CleanContent(content, mentions);
+        var quote = ExtractQuotedText(d, mentions);
+        return string.IsNullOrEmpty(quote) ? text : "[引用：" + quote + "]\n" + text;
     }
 
     /// <summary>
